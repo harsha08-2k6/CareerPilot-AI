@@ -63,6 +63,8 @@ class Job(Base):
 
     application_url: Mapped[str] = mapped_column(String(1000), nullable=False)
     source_name: Mapped[str] = mapped_column(String(120), default="direct", nullable=False)
+    aggregator_provider: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    original_board: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     verification_status: Mapped[str] = mapped_column(String(50), default="verified", nullable=False)
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_expired: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)

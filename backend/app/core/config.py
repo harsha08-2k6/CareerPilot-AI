@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     ADZUNA_APP_ID: str = ""
     ADZUNA_APP_KEY: str = ""
     RAPIDAPI_KEY: str = ""
+    APIFY_API_TOKEN: str = ""
+    APIFY_INDIA_ACTOR_ID: str = "fantastic-jobs~naukri-jobs-scraper"
+    APIFY_MAX_USD_PER_RUN: float = 0.25
+    SERPAPI_API_KEY: str = ""
+    JOOBLE_API_KEY: str = ""
 
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = ""
@@ -55,6 +60,14 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "./storage/uploads"
     GENERATED_DIR: str = "./storage/generated"
     MAX_UPLOAD_SIZE_MB: int = 10
+
+    # Configurable ATS Resume Checker weights
+    ATS_WEIGHT_SKILLS: float = 0.30
+    ATS_WEIGHT_KEYWORDS: float = 0.20
+    ATS_WEIGHT_EXPERIENCE: float = 0.20
+    ATS_WEIGHT_EDUCATION: float = 0.10
+    ATS_WEIGHT_STRUCTURE: float = 0.10
+    ATS_WEIGHT_FORMATTING: float = 0.10
 
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 120
 

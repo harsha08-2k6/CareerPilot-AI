@@ -1,7 +1,7 @@
 from app.models.application import Application, ApplicationAnswer, ApplicationEvent, ApplicationSubmissionLog, Interview
 from app.models.automation import AutomationLog, AutomationSetting, EmailConnection, Notification
 from app.models.job import Company, Job, JobMatch, JobSearchHistory, JobSearchTask, JobSkill, JobSource, JobSourceLink
-from app.models.resume import Resume, ResumeVersion
+from app.models.resume import ATSAnalysis, Resume, ResumeVersion
 from app.models.user import (
     Achievement,
     AuditLog,
@@ -28,6 +28,7 @@ __all__ = [
     "AuditLog",
     "Resume",
     "ResumeVersion",
+    "ATSAnalysis",
     "Company",
     "JobSource",
     "JobSourceLink",

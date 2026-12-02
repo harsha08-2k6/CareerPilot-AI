@@ -42,6 +42,30 @@ def _normalize_title_for_dedup(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _dedup_jobs_for_display(jobs: List[Job]) -> List[Job]:
+    """Collapse duplicate job cards (same URL or same company + title + city) for clean display."""
+    seen_urls = set()
+    seen_keys = set()
+    unique: List[Job] = []
+    for job in jobs:
+        url_key = (job.application_url or "").split("?")[0].rstrip("/").lower()
+        title_key = (
+            (job.company or "").strip().lower(),
+            _normalize_title_for_dedup(job.title),
+            (job.city or "").strip().lower(),
+        )
+        if url_key and url_key in seen_urls:
+            continue
+        if title_key[0] and title_key[1] and title_key in seen_keys:
+            continue
+        if url_key:
+            seen_urls.add(url_key)
+        if title_key[0] and title_key[1]:
+            seen_keys.add(title_key)
+        unique.append(job)
+    return unique
+
+
 def _is_sqlite_lock_error(exc: OperationalError) -> bool:
     return "locked" in str(exc).lower() or "busy" in str(exc).lower()
 
@@ -372,7 +396,7 @@ def browse_jobs_paginated(
         job_category, source, min_stipend, max_stipend, posted_within_days,
         has_deadline, fresher_only, include_expired,
     )
-    all_jobs = query.order_by(Job.created_at.desc()).all()
+    all_jobs = _dedup_jobs_for_display(query.order_by(Job.created_at.desc()).all())
 
     if skills:
         skill_terms = [s.strip().lower() for s in skills.split(",") if s.strip()]
@@ -438,7 +462,7 @@ def list_jobs(
         job_category, source, min_stipend, max_stipend, posted_within_days,
         has_deadline, fresher_only, include_expired,
     )
-    jobs = query.order_by(Job.created_at.desc()).offset(offset).limit(limit).all()
+    jobs = _dedup_jobs_for_display(query.order_by(Job.created_at.desc()).all())
 
     if skills:
         skill_terms = [s.strip().lower() for s in skills.split(",") if s.strip()]
@@ -460,7 +484,7 @@ def list_jobs(
         ]
     elif min_score is not None:
         attached = [j for j in attached if j.match and j.match.overall_score >= min_score]
-    return attached
+    return attached[offset: offset + limit]
 
 
 @router.get("/recommended", response_model=List[JobResponse])
@@ -551,13 +575,14 @@ async def search_and_discover_jobs(
     db.add(task_rec)
     _commit_with_retry(db)
 
-    # Stage 1: Fetch from external API adapters (with 3-min cache unless force_refresh=True)
+    # Stage 1: Fetch from external API adapters (respecting per-provider refresh interval unless force_refresh=True)
     async def fetch_with_cache(src):
         started_at = datetime.now(timezone.utc)
         t0 = time.perf_counter()
+        ttl_seconds = max(SEARCH_CACHE_TTL_SECONDS, getattr(src, "refresh_interval_minutes", 3) * 60.0)
         cache_key = f"{src.name}|{payload.query.strip().lower()}|{payload.limit_per_source}"
         cached = None if payload.force_refresh else _search_cache.get(cache_key)
-        if cached and (time.time() - cached[0]) < SEARCH_CACHE_TTL_SECONDS:
+        if cached and (time.time() - cached[0]) < ttl_seconds:
             completed_at = datetime.now(timezone.utc)
             cached_meta = cached[1]
             return {
@@ -566,6 +591,7 @@ async def search_and_discover_jobs(
                 "has_more": cached_meta.get("has_more", False),
                 "total_available": cached_meta.get("total_available"),
                 "pagination_note": cached_meta.get("pagination_note", ""),
+                "usage_info": cached_meta.get("usage_info", ""),
                 "started_at": started_at.isoformat(),
                 "completed_at": completed_at.isoformat(),
                 "duration_ms": int((time.perf_counter() - t0) * 1000),
@@ -578,6 +604,7 @@ async def search_and_discover_jobs(
             "has_more": fetch_res.has_more,
             "total_available": fetch_res.total_available,
             "pagination_note": fetch_res.pagination_note,
+            "usage_info": fetch_res.usage_info,
         }
         _search_cache[cache_key] = (time.time(), cached_payload)
         completed_at = datetime.now(timezone.utc)
@@ -697,6 +724,8 @@ async def search_and_discover_jobs(
                     stipend_numeric=item.stipend_numeric,
                     application_url=item.application_url,
                     source_name=item.source_name,
+                    aggregator_provider=item.aggregator_provider,
+                    original_board=item.original_board,
                     verification_status=item.verification_status,
                     is_demo=item.is_demo,
                     posted_at=item.posted_at,
@@ -723,7 +752,7 @@ async def search_and_discover_jobs(
                 "display_name": src.display_name,
                 "category": reg_def.category if reg_def else "company_career",
                 "search_method": "api_adapter",
-                "integration_type": "Official career page" if is_official else "Automated API",
+                "integration_type": "Direct official source" if getattr(src, "integration_category", "") == "direct_official" or is_official else "Aggregator result",
                 "status": honest_status,
                 "count": src_india_count,
                 "raw_results": len(batch),
@@ -737,6 +766,7 @@ async def search_and_discover_jobs(
                 "total_available": batch_result.get("total_available"),
                 "queries_executed": effective_queries[:5],
                 "pagination_note": batch_result.get("pagination_note", ""),
+                "usage_info": batch_result.get("usage_info", ""),
                 "pagination_status": "has_more" if batch_result.get("has_more") else "complete",
                 "started_at": batch_result["started_at"],
                 "completed_at": batch_result["completed_at"],

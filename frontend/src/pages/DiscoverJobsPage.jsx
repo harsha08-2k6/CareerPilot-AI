@@ -537,6 +537,7 @@ export function DiscoverJobsPage() {
                               Pages: {st.pages_retrieved || 1} · Raw: {st.raw_results ?? st.results_returned ?? 0} · Valid India: {st.valid_jobs ?? st.count ?? 0} · New: {st.new_discovered ?? 0} · Dups: {st.duplicates ?? 0}
                               {st.rejected_india ? ` · Rejected (India): ${st.rejected_india}` : ""}
                               {st.has_more ? " · More results available" : ""}
+                              {st.usage_info ? ` · ${st.usage_info}` : ""}
                             </div>
                           )}
                           {st.error && <div className="mt-0.5 text-[11px] text-amber-400">{st.error}</div>}
@@ -828,7 +829,10 @@ export function DiscoverJobsPage() {
                   </div>
 
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-                    <span className="inline-flex items-center gap-1"><Globe className="h-3 w-3" /> {job.source_name}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Globe className="h-3 w-3" /> Found through: {job.aggregator_provider || job.source_name}
+                    </span>
+                    {job.original_board && <span>• Apply on: {job.original_board}</span>}
                     <span>• {job.verification_status}</span>
                     {job.posted_at && <span>• Posted {new Date(job.posted_at).toLocaleDateString()}</span>}
                     {job.source_links?.length > 1 && (

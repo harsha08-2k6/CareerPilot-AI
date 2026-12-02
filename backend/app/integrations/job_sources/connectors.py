@@ -76,6 +76,9 @@ class GreenhouseIndiaSource(BaseJobSource):
     source_type = "api"
     base_url = "https://boards-api.greenhouse.io/v1/boards"
     is_auto_apply_permitted = False
+    provider_priority = 1
+    integration_category = "direct_official"
+    refresh_interval_minutes = 60
 
     BOARDS = [
         ("zscaler", "Zscaler"),
@@ -216,6 +219,9 @@ class LeverIndiaSource(BaseJobSource):
     source_type = "api"
     base_url = "https://api.lever.co/v0/postings"
     is_auto_apply_permitted = False
+    provider_priority = 1
+    integration_category = "direct_official"
+    refresh_interval_minutes = 60
 
     BOARDS = [
         ("meesho", "Meesho"),
@@ -377,6 +383,8 @@ class AdzunaIndiaSource(BaseJobSource):
                                 description=desc,
                                 application_url=item.get("redirect_url", "https://www.adzuna.in"),
                                 source_name=self.name,
+                                aggregator_provider=self.name,
+                                original_board="Adzuna India",
                                 location=val.normalized_location,
                                 country=val.country,
                                 state=val.state,
@@ -455,6 +463,8 @@ class JSearchRapidAPISource(BaseJobSource):
                             description=desc,
                             application_url=item.get("job_apply_link", ""),
                             source_name=self.name,
+                            aggregator_provider=self.name,
+                            original_board=str(item.get("job_publisher") or "JSearch Aggregator"),
                             location=val.normalized_location,
                             country=val.country,
                             state=val.state,
@@ -736,6 +746,9 @@ class GoogleCareersIndiaSource(BaseJobSource):
     source_type = "api"
     base_url = "https://www.google.com/about/careers/applications/jobs/results/"
     is_auto_apply_permitted = False
+    provider_priority = 1
+    integration_category = "direct_official"
+    refresh_interval_minutes = 60
 
     async def fetch_jobs(self, query: str = "", limit: int = 250) -> List[NormalizedJob]:
         return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
@@ -903,6 +916,9 @@ class AmazonJobsIndiaSource(BaseJobSource):
     source_type = "api"
     base_url = "https://www.amazon.jobs/en/search.json"
     is_auto_apply_permitted = False
+    provider_priority = 1
+    integration_category = "direct_official"
+    refresh_interval_minutes = 60
 
     async def fetch_jobs(self, query: str = "", limit: int = 250) -> List[NormalizedJob]:
         return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
@@ -1011,6 +1027,420 @@ class AmazonJobsIndiaSource(BaseJobSource):
             total_available=max_hits,
             pagination_note=f"Retrieved {pages_retrieved} Amazon Jobs India pages ({len(raw_jobs)} unique postings)",
         )
+
+
+class SmartRecruitersIndiaSource(BaseJobSource):
+    """Official SmartRecruiters public postings API for MNCs hiring in India (e.g. Bosch India)."""
+
+    name = "smartrecruiters_india"
+    display_name = "Official Company Boards (SmartRecruiters India)"
+    source_type = "api"
+    base_url = "https://api.smartrecruiters.com/v1/companies"
+    is_auto_apply_permitted = False
+    provider_priority = 1
+    integration_category = "direct_official"
+    refresh_interval_minutes = 60
+
+    COMPANIES = [
+        ("BoschGroup", "Bosch India"),
+    ]
+
+    async def fetch_jobs(self, query: str = "", limit: int = 250) -> List[NormalizedJob]:
+        return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
+
+    async def fetch_jobs_with_meta(self, query: str = "", limit: int = 250) -> FetchResult:
+        analyzer = JobDescriptionAnalyzer()
+        raw_postings: List[tuple[str, str, dict]] = []
+        pages_retrieved = 0
+        total_available: Optional[int] = None
+        timeout = get_settings().SEARCH_REQUEST_TIMEOUT_SECONDS
+        q_low = query.lower().strip()
+
+        async with httpx.AsyncClient(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            for slug, comp_name in self.COMPANIES:
+                for offset in (0, 100, 200):
+                    if len(raw_postings) >= limit:
+                        break
+                    try:
+                        resp = await _get_with_retry(
+                            client,
+                            f"{self.base_url}/{slug}/postings",
+                            params={"country": "in", "limit": 100, "offset": offset},
+                        )
+                        if resp.status_code != 200:
+                            break
+                        data = resp.json()
+                        pages_retrieved += 1
+                        if isinstance(data.get("totalFound"), int):
+                            total_available = (total_available or 0) + data["totalFound"] if offset == 0 else total_available
+                        content = data.get("content", [])
+                        if not content:
+                            break
+                        for item in content:
+                            title = item.get("name", "")
+                            loc = item.get("location") or {}
+                            loc_str = ", ".join(filter(None, [loc.get("city"), loc.get("region"), "India"]))
+                            if q_low and not matches_keywords(q_low, title, comp_name, loc_str):
+                                continue
+                            raw_postings.append((slug, comp_name, item))
+                        if len(content) < 100:
+                            break
+                    except Exception as exc:
+                        logger.warning("SmartRecruiters fetch failed (%s): %s", slug, repr(exc))
+                        break
+
+        raw_postings.sort(
+            key=lambda x: (
+                0 if "intern" in (x[2].get("name") or "").lower() else 1,
+                0 if any(k in (x[2].get("name") or "").lower() for k in ("security", "software", "engineer", "developer", "graduate", "trainee")) else 1,
+            )
+        )
+
+        results: List[NormalizedJob] = []
+        for slug, comp_name, item in raw_postings[:limit]:
+            jid = str(item.get("id") or item.get("uuid") or "")
+            title = str(item.get("name") or "Engineering Role").strip()
+            loc = item.get("location") or {}
+            raw_loc = ", ".join(filter(None, [loc.get("city"), loc.get("region"), "India"]))
+            val = validate_india_location(raw_loc, title=title)
+            if not val.is_india_verified:
+                continue
+            dept = (item.get("department") or {}).get("label", "")
+            exp = (item.get("experienceLevel") or {}).get("label", "")
+            desc = f"{title} at {comp_name}. Department: {dept}. Experience Level: {exp}. Location: {raw_loc}."
+            analyzed = await analyzer.analyze(title, desc)
+            posted = None
+            if item.get("releasedDate"):
+                try:
+                    posted = datetime.fromisoformat(str(item["releasedDate"]).replace("Z", "+00:00"))
+                except ValueError:
+                    posted = None
+            results.append(
+                NormalizedJob(
+                    external_id=f"sr-{slug}-{jid}",
+                    title=title,
+                    company=comp_name,
+                    description=desc,
+                    application_url=f"https://jobs.smartrecruiters.com/{slug}/{jid}",
+                    source_name=self.name,
+                    original_board=f"SmartRecruiters ({comp_name})",
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode="remote" if loc.get("remote") else analyzed.get("work_mode", "onsite"),
+                    opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                    required_experience=exp or analyzed.get("required_experience", ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    posted_at=posted,
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+        has_more = bool(total_available and len(results) < total_available and len(raw_postings) >= limit)
+        return FetchResult(
+            items=results,
+            pages_retrieved=pages_retrieved,
+            has_more=has_more,
+            total_available=total_available,
+            pagination_note=f"Queried SmartRecruiters India ({pages_retrieved} pages)",
+        )
+
+
+class SerpApiGoogleJobsSource(BaseJobSource):
+    """Google Jobs aggregator via SerpApi (requires SERPAPI_API_KEY in .env)."""
+
+    name = "serpapi_google_jobs"
+    display_name = "Google Jobs via SerpApi"
+    source_type = "api"
+    base_url = "https://serpapi.com/search.json"
+    is_auto_apply_permitted = False
+    provider_priority = 2
+    integration_category = "aggregator"
+    refresh_interval_minutes = 180
+
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
+        return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
+
+    async def fetch_jobs_with_meta(self, query: str = "", limit: int = 100) -> FetchResult:
+        settings = get_settings()
+        if not settings.SERPAPI_API_KEY:
+            raise PermissionError("Credentials required: set SERPAPI_API_KEY in .env.")
+
+        analyzer = JobDescriptionAnalyzer()
+        queries = [query.strip()] if query.strip() else ["Cybersecurity Intern India", "Software Engineering Intern India", "Graduate Engineer Trainee India"]
+        results: List[NormalizedJob] = []
+        pages_retrieved = 0
+        seen_ids = set()
+        timeout = settings.SEARCH_REQUEST_TIMEOUT_SECONDS
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for q_term in queries:
+                if len(results) >= limit:
+                    break
+                next_token = None
+                for _page in range(2):
+                    if len(results) >= limit:
+                        break
+                    params = {
+                        "engine": "google_jobs",
+                        "q": q_term,
+                        "location": "India",
+                        "gl": "in",
+                        "hl": "en",
+                        "api_key": settings.SERPAPI_API_KEY,
+                    }
+                    if next_token:
+                        params["next_page_token"] = next_token
+                    resp = await _get_with_retry(client, self.base_url, params=params)
+                    if resp.status_code in (401, 403):
+                        raise PermissionError("Authentication failed: invalid SERPAPI_API_KEY.")
+                    if resp.status_code == 429:
+                        raise RuntimeError("SerpApi rate/quota limit exceeded (HTTP 429).")
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if data.get("error"):
+                        raise RuntimeError(f"SerpApi error: {str(data['error'])[:200]}")
+                    pages_retrieved += 1
+                    for item in data.get("jobs_results", []):
+                        jid = str(item.get("job_id") or "")
+                        if not jid or jid in seen_ids:
+                            continue
+                        seen_ids.add(jid)
+                        title = str(item.get("title") or "").strip()
+                        desc = str(item.get("description") or title).strip()
+                        raw_loc = str(item.get("location") or "India").strip()
+                        val = validate_india_location(raw_loc, title=title, description=desc)
+                        if not val.is_india_verified:
+                            continue
+                        apply_opts = item.get("apply_options") or []
+                        apply_url = ""
+                        if isinstance(apply_opts, list) and apply_opts:
+                            apply_url = str(apply_opts[0].get("link") or "")
+                        if not apply_url:
+                            apply_url = str(item.get("share_link") or "https://www.google.com/search?q=" + q_term.replace(" ", "+"))
+                        via = str(item.get("via") or "Google Jobs").replace("via ", "").strip()
+                        analyzed = await analyzer.analyze(title, desc)
+                        results.append(
+                            NormalizedJob(
+                                external_id=f"serpapi-{jid[:120]}",
+                                title=title,
+                                company=str(item.get("company_name") or "Unknown").strip(),
+                                company_logo=str(item.get("thumbnail") or ""),
+                                description=desc,
+                                application_url=apply_url,
+                                source_name=self.name,
+                                aggregator_provider=self.name,
+                                original_board=via or "Google Jobs",
+                                location=val.normalized_location,
+                                country=val.country,
+                                state=val.state,
+                                city=val.city,
+                                is_india_verified=True,
+                                job_category=_infer_category(title),
+                                work_mode="remote" if "remote" in raw_loc.lower() else analyzed.get("work_mode", "onsite"),
+                                opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                                required_skills=analyzed.get("required_skills", []),
+                                preferred_skills=analyzed.get("preferred_skills", []),
+                                verification_status="verified",
+                                is_demo=False,
+                            )
+                        )
+                        if len(results) >= limit:
+                            break
+                    next_token = (data.get("serpapi_pagination") or {}).get("next_page_token")
+                    if not next_token:
+                        break
+        return FetchResult(items=results[:limit], pages_retrieved=pages_retrieved, has_more=len(results) >= limit)
+
+
+class ApifyIndiaJobsSource(BaseJobSource):
+    """Apify India Jobs Feed covering Naukri, Internshala, Foundit, Shine, Instahyre, Cutshort, Unstop (requires APIFY_API_TOKEN)."""
+
+    name = "apify_india_jobs"
+    display_name = "Apify India Jobs Feed"
+    source_type = "api"
+    base_url = "https://api.apify.com/v2/acts"
+    is_auto_apply_permitted = False
+    provider_priority = 3
+    integration_category = "aggregator"
+    refresh_interval_minutes = 360
+
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
+        return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
+
+    async def fetch_jobs_with_meta(self, query: str = "", limit: int = 100) -> FetchResult:
+        settings = get_settings()
+        if not settings.APIFY_API_TOKEN:
+            raise PermissionError("Credentials required: set APIFY_API_TOKEN in .env.")
+
+        analyzer = JobDescriptionAnalyzer()
+        actor_id = settings.APIFY_INDIA_ACTOR_ID.strip()
+        url = f"{self.base_url}/{actor_id}/run-sync-get-dataset-items"
+        q_term = query.strip() or "Cybersecurity OR Software Intern"
+        max_items = min(limit, 100)
+
+        async with httpx.AsyncClient(timeout=max(settings.SEARCH_REQUEST_TIMEOUT_SECONDS, 45.0)) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {settings.APIFY_API_TOKEN}"},
+                params={
+                    "maxTotalChargeUsd": settings.APIFY_MAX_USD_PER_RUN,
+                    "limit": max_items,
+                },
+                json={
+                    "keyword": q_term,
+                    "search": q_term,
+                    "location": "India",
+                    "maxItems": max_items,
+                },
+            )
+            if resp.status_code in (401, 403):
+                raise PermissionError("Authentication failed: invalid APIFY_API_TOKEN.")
+            if resp.status_code in (402, 429):
+                raise RuntimeError(f"Apify usage/spend limit reached (HTTP {resp.status_code}).")
+            resp.raise_for_status()
+            items = resp.json()
+            if not isinstance(items, list):
+                items = []
+
+        results: List[NormalizedJob] = []
+        for idx, item in enumerate(items[:limit]):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or item.get("jobTitle") or "").strip()
+            if not title:
+                continue
+            desc = _strip_html(str(item.get("description") or item.get("jobDescription") or title))
+            raw_loc = str(item.get("location") or item.get("city") or "India").strip()
+            val = validate_india_location(raw_loc, title=title, description=desc)
+            if not val.is_india_verified:
+                continue
+            app_url = str(item.get("url") or item.get("applyUrl") or item.get("jobUrl") or "")
+            if not app_url:
+                continue
+            ext_id = str(item.get("id") or item.get("jobId") or f"apify-{idx}-{abs(hash(app_url))}")
+            board = str(item.get("source") or item.get("portal") or item.get("board") or "Apify India Feed").strip()
+            analyzed = await analyzer.analyze(title, desc)
+            results.append(
+                NormalizedJob(
+                    external_id=f"apify-{ext_id[:120]}",
+                    title=title,
+                    company=str(item.get("company") or item.get("companyName") or "Unknown").strip(),
+                    description=desc,
+                    application_url=app_url,
+                    source_name=self.name,
+                    aggregator_provider=self.name,
+                    original_board=board,
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode=analyzed.get("work_mode", "onsite"),
+                    opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                    compensation=str(item.get("salary") or ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+        return FetchResult(
+            items=results,
+            pages_retrieved=1,
+            has_more=len(items) >= max_items,
+            usage_info=f"Capped at ${settings.APIFY_MAX_USD_PER_RUN:.2f}/run",
+        )
+
+
+class JoobleIndiaSource(BaseJobSource):
+    """Official Jooble REST API for India jobs (requires JOOBLE_API_KEY in .env)."""
+
+    name = "jooble_india_api"
+    display_name = "Jooble India API"
+    source_type = "api"
+    base_url = "https://jooble.org/api"
+    is_auto_apply_permitted = False
+    provider_priority = 2
+    integration_category = "aggregator"
+    refresh_interval_minutes = 180
+
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
+        return (await self.fetch_jobs_with_meta(query=query, limit=limit)).items
+
+    async def fetch_jobs_with_meta(self, query: str = "", limit: int = 100) -> FetchResult:
+        settings = get_settings()
+        if not settings.JOOBLE_API_KEY:
+            raise PermissionError("Credentials required: set JOOBLE_API_KEY in .env.")
+
+        analyzer = JobDescriptionAnalyzer()
+        q_term = query.strip() or "Cybersecurity OR Software Intern"
+        results: List[NormalizedJob] = []
+        pages_retrieved = 0
+        seen_ids = set()
+
+        async with httpx.AsyncClient(timeout=settings.SEARCH_REQUEST_TIMEOUT_SECONDS) as client:
+            for page in (1, 2):
+                if len(results) >= limit:
+                    break
+                resp = await client.post(
+                    f"{self.base_url}/{settings.JOOBLE_API_KEY}",
+                    json={"keywords": q_term, "location": "India", "page": page},
+                )
+                if resp.status_code in (401, 403):
+                    raise PermissionError("Authentication failed: invalid JOOBLE_API_KEY.")
+                if resp.status_code == 429:
+                    raise RuntimeError("Jooble API rate limit exceeded (HTTP 429).")
+                resp.raise_for_status()
+                pages_retrieved += 1
+                batch = resp.json().get("jobs", [])
+                if not batch:
+                    break
+                for item in batch:
+                    jid = str(item.get("id") or "")
+                    if not jid or jid in seen_ids:
+                        continue
+                    seen_ids.add(jid)
+                    title = str(item.get("title") or "").strip()
+                    desc = _strip_html(str(item.get("snippet") or title))
+                    raw_loc = str(item.get("location") or "India").strip()
+                    val = validate_india_location(raw_loc, title=title, description=desc)
+                    if not val.is_india_verified:
+                        continue
+                    analyzed = await analyzer.analyze(title, desc)
+                    results.append(
+                        NormalizedJob(
+                            external_id=f"jooble-{jid}",
+                            title=title,
+                            company=str(item.get("company") or "Unknown").strip(),
+                            description=desc,
+                            application_url=str(item.get("link") or "https://in.jooble.org"),
+                            source_name=self.name,
+                            aggregator_provider=self.name,
+                            original_board=str(item.get("source") or "Jooble").strip(),
+                            location=val.normalized_location,
+                            country=val.country,
+                            state=val.state,
+                            city=val.city,
+                            is_india_verified=True,
+                            job_category=_infer_category(title),
+                            work_mode=analyzed.get("work_mode", "onsite"),
+                            opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                            compensation=str(item.get("salary") or ""),
+                            required_skills=analyzed.get("required_skills", []),
+                            preferred_skills=analyzed.get("preferred_skills", []),
+                            verification_status="verified",
+                            is_demo=False,
+                        )
+                    )
+                    if len(results) >= limit:
+                        break
+        return FetchResult(items=results[:limit], pages_retrieved=pages_retrieved, has_more=len(results) >= limit)
 
 
 class DemoJobSource(BaseJobSource):
@@ -1168,12 +1598,17 @@ def get_registered_sources(include_demo: bool = False) -> List[BaseJobSource]:
         AmazonJobsIndiaSource(),
         GreenhouseIndiaSource(),
         LeverIndiaSource(),
+        SmartRecruitersIndiaSource(),
+        SerpApiGoogleJobsSource(),
+        JoobleIndiaSource(),
         AdzunaIndiaSource(),
         JSearchRapidAPISource(),
+        ApifyIndiaJobsSource(),
         RemotiveSource(),
         ArbeitnowSource(),
         JobicyIndiaSource(),
     ]
+    sources.sort(key=lambda s: getattr(s, "provider_priority", 2))
     if include_demo:
         sources.append(DemoJobSource())
     return sources

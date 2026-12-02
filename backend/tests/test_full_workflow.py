@@ -597,6 +597,35 @@ def test_missing_credentials_and_source_failure_isolation(client: TestClient, mo
     assert statuses["demo_board"]["valid_jobs"] >= 4
 
 
+def test_discover_browse_hides_duplicate_cards():
+    from types import SimpleNamespace
+    from app.api.jobs import _dedup_jobs_for_display
+
+    jobs = [
+        SimpleNamespace(
+            company="Amazon",
+            title="Software Development Engineer Intern",
+            city="Bengaluru",
+            application_url="https://www.amazon.jobs/en/jobs/101/sde-intern",
+        ),
+        SimpleNamespace(
+            company="Amazon",
+            title="Software Development Engineer Intern",
+            city="Bengaluru",
+            application_url="https://www.amazon.jobs/en/jobs/102/sde-intern",
+        ),
+        SimpleNamespace(
+            company="Google",
+            title="Software Engineering Intern",
+            city="Hyderabad",
+            application_url="https://www.google.com/about/careers/applications/jobs/results/201",
+        ),
+    ]
+    deduped = _dedup_jobs_for_display(jobs)
+    assert len(deduped) == 2
+    assert [j.company for j in deduped] == ["Amazon", "Google"]
+
+
 def test_same_company_different_job_ids_not_merged(client: TestClient):
     from app.api.jobs import _find_duplicate_job
     from app.core.database import SessionLocal
@@ -652,3 +681,84 @@ def test_same_company_different_job_ids_not_merged(client: TestClient):
         assert _find_duplicate_job(db, cross_source_posting) is not None
     finally:
         db.close()
+
+
+def test_multi_provider_attribution_and_credentials(client: TestClient, monkeypatch):
+    import httpx
+    from app.core.config import get_settings
+
+    # Verify missing credentials report "Credentials required" for new aggregators
+    client.post("/api/auth/register", json={
+        "email": "multiprovider@example.com",
+        "password": "Password123!",
+        "full_name": "Multi Provider Tester",
+    })
+    login = client.post("/api/auth/login", json={
+        "email": "multiprovider@example.com",
+        "password": "Password123!",
+    })
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    cred_res = client.post(
+        "/api/jobs/search",
+        headers=headers,
+        json={
+            "query": "",
+            "sources": ["serpapi_google_jobs", "apify_india_jobs", "jooble_india_api"],
+            "force_refresh": True,
+        },
+    )
+    assert cred_res.status_code == 200
+    st_map = {s["name"]: s for s in cred_res.json()["source_statuses"]}
+    assert st_map["serpapi_google_jobs"]["status"] == "Credentials required"
+    assert st_map["apify_india_jobs"]["status"] == "Credentials required"
+    assert st_map["jooble_india_api"]["status"] == "Credentials required"
+
+    # Mock SerpApi response with SERPAPI_API_KEY set to verify accurate attribution
+    settings = get_settings()
+    monkeypatch.setattr(settings, "SERPAPI_API_KEY", "test-serpapi-key")
+
+    class _FakeSerpResp:
+        status_code = 200
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {
+                "jobs_results": [
+                    {
+                        "job_id": "serp-job-101",
+                        "title": "Cybersecurity Intern",
+                        "company_name": "Razorpay",
+                        "location": "Bengaluru, Karnataka, India",
+                        "via": "via LinkedIn",
+                        "description": "Security engineering internship in Bengaluru.",
+                        "apply_options": [{"title": "Apply on LinkedIn", "link": "https://www.linkedin.com/jobs/view/999999"}],
+                    }
+                ]
+            }
+
+    async def _fake_serp_get(self, url, *args, **kwargs):
+        return _FakeSerpResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_serp_get)
+
+    serp_res = client.post(
+        "/api/jobs/search",
+        headers=headers,
+        json={
+            "query": "Cybersecurity Intern",
+            "sources": ["serpapi_google_jobs"],
+            "force_refresh": True,
+        },
+    )
+    assert serp_res.status_code == 200, serp_res.text
+    browse = client.get("/api/jobs/browse?source=serpapi_google_jobs&resume_filter=false", headers=headers)
+    assert browse.status_code == 200
+    items = browse.json()["items"]
+    assert any(
+        j["title"] == "Cybersecurity Intern"
+        and j["aggregator_provider"] == "serpapi_google_jobs"
+        and j["original_board"] == "LinkedIn"
+        and j["application_url"] == "https://www.linkedin.com/jobs/view/999999"
+        for j in items
+    )

@@ -13,6 +13,8 @@ class NormalizedJob:
     description: str
     application_url: str
     source_name: str
+    aggregator_provider: str = ""
+    original_board: str = ""
     location: str = ""
     country: str = ""
     state: str = ""
@@ -50,6 +52,7 @@ class FetchResult:
     has_more: bool = False
     total_available: Optional[int] = None
     pagination_note: str = ""
+    usage_info: str = ""
 
 
 class BaseJobSource(ABC):
@@ -58,6 +61,9 @@ class BaseJobSource(ABC):
     source_type: str
     base_url: str
     is_auto_apply_permitted: bool = False
+    provider_priority: int = 2  # 1=official_board, 2=broad_aggregator, 3=indian_feed, 4=specialized
+    integration_category: str = "aggregator"  # direct_official | aggregator
+    refresh_interval_minutes: int = 120
 
     @abstractmethod
     async def fetch_jobs(self, query: str = "", limit: int = 200) -> List[NormalizedJob]:

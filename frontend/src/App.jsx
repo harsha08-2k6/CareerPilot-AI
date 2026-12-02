@@ -11,6 +11,7 @@ import { DashboardPage } from "@/pages/DashboardPage";
 import { DiscoverJobsPage } from "@/pages/DiscoverJobsPage";
 import { RecommendedJobsPage } from "@/pages/RecommendedJobsPage";
 import { ResumeStudioPage } from "@/pages/ResumeStudioPage";
+import { ATSCheckerPage } from "@/pages/ATSCheckerPage";
 import { ApplicationsPage } from "@/pages/ApplicationsPage";
 import { AutoApplyPage } from "@/pages/AutoApplyPage";
 import { InterviewPrepPage } from "@/pages/InterviewPrepPage";
@@ -65,6 +66,7 @@ export default function App() {
                   <Route path="discover" element={<DiscoverJobsPage />} />
                   <Route path="recommended" element={<RecommendedJobsPage />} />
                   <Route path="resume-studio" element={<ResumeStudioPage />} />
+                  <Route path="ats-checker" element={<ATSCheckerPage />} />
                   <Route path="applications" element={<ApplicationsPage />} />
                   <Route path="auto-apply" element={<AutoApplyPage />} />
                   <Route path="interview-prep" element={<InterviewPrepPage />} />

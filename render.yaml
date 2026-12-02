@@ -23,6 +23,18 @@ services:
         value: local_fallback
       - key: DEMO_MODE
         value: "false"
+      - key: APIFY_API_TOKEN
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
+      - key: JOOBLE_API_KEY
+        sync: false
+      - key: ADZUNA_APP_ID
+        sync: false
+      - key: ADZUNA_APP_KEY
+        sync: false
+      - key: RAPIDAPI_KEY
+        sync: false
       - key: BACKEND_CORS_ORIGINS
         value: '["http://localhost:5173","https://career-pilot-ai-81kh.vercel.app"]'
 

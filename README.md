@@ -93,3 +93,11 @@ pytest tests -v
 cd frontend
 npm run build
 ```
+
+## ATS Resume Checker
+
+Navigate to **ATS Resume Checker** (`/ats-checker`) to upload a text-based PDF or DOCX resume, paste a job description or pick a discovered job from CareerPilot AI, and receive:
+- **Estimated ATS Compatibility Score** (0–100) using configurable weights (`ATS_WEIGHT_SKILLS`, `ATS_WEIGHT_KEYWORDS`, `ATS_WEIGHT_EXPERIENCE`, `ATS_WEIGHT_EDUCATION`, `ATS_WEIGHT_STRUCTURE`, `ATS_WEIGHT_FORMATTING` in `.env`)
+- **Keyword Analysis** (Matched, Missing Important, and Suggested if genuine)
+- **Formatting & Structure Diagnostics** plus truthful **AI / Rule-Based Recommendations**
+- **Improve My Resume** side-by-side comparison with PDF/DOCX export and user-scoped analysis history (full resume text is never persisted)

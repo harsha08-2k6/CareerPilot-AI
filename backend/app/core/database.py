@@ -57,6 +57,8 @@ def ensure_schema_columns() -> None:
             "required_experience": "VARCHAR(120) NOT NULL DEFAULT ''",
             "internship_duration": "VARCHAR(80) NOT NULL DEFAULT ''",
             "last_verified_at": "DATETIME",
+            "aggregator_provider": "VARCHAR(120) NOT NULL DEFAULT ''",
+            "original_board": "VARCHAR(120) NOT NULL DEFAULT ''",
         },
         "job_search_history": {
             "sources_succeeded": "INTEGER NOT NULL DEFAULT 0",

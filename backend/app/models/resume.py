@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -47,3 +47,24 @@ class ResumeVersion(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     base_resume: Mapped["Resume"] = relationship(back_populates="versions")
+
+
+class ATSAnalysis(Base):
+    __tablename__ = "ats_analyses"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    job_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), index=True, nullable=True)
+    job_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    company: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    resume_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    ats_score: Mapped[float] = mapped_column(Float, nullable=False)
+    status_label: Mapped[str] = mapped_column(String(50), default="Needs Improvement", nullable=False)
+    category_scores: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    matched_keywords: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    missing_keywords: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    suggested_keywords: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    issues: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    recommendations: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    analysis_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

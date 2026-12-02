@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from app.api import (
     analytics,
     applications,
+    ats,
     auth,
     automation,
     email,
@@ -82,6 +83,7 @@ def health_check():
 app.include_router(auth.router)
 app.include_router(profile.router)
 app.include_router(resumes.router)
+app.include_router(ats.router)
 app.include_router(jobs.router)
 app.include_router(applications.router)
 app.include_router(automation.router)

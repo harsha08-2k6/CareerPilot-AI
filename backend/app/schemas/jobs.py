@@ -11,6 +11,7 @@ class JobSearchRequest(BaseModel):
     include_demo: bool = False
     india_only: bool = True
     force_refresh: bool = False
+    only_new: bool = False
     limit_per_source: int = Field(default=250, ge=1, le=500)
 
 
@@ -108,6 +109,8 @@ class JobResponse(BaseModel):
     stipend_numeric: Optional[float]
     application_url: str
     source_name: str
+    aggregator_provider: str = ""
+    original_board: str = ""
     verification_status: str
     is_demo: bool
     is_expired: bool
