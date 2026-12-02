@@ -551,6 +551,104 @@ def test_google_careers_internship_discovery_and_diagnostics(client: TestClient,
     diag = diag_res.json()
     assert diag["sources_checked"] == 1
     assert any(
-        s["name"] == "google_careers_india" and s["status"] == "Search successful"
+        s["name"] == "google_careers_india"
+        and s["status"] in {"Working", "Partial"}
+        and s.get("pages_retrieved", 0) >= 1
         for s in diag["source_coverage"]
     )
+
+
+def test_missing_credentials_and_source_failure_isolation(client: TestClient, monkeypatch):
+    from app.integrations.job_sources.connectors import AmazonJobsIndiaSource
+
+    async def _boom(self, query: str = "", limit: int = 250):
+        raise RuntimeError("Simulated upstream timeout")
+
+    monkeypatch.setattr(AmazonJobsIndiaSource, "fetch_jobs_with_meta", _boom)
+
+    client.post("/api/auth/register", json={
+        "email": "isolation@example.com",
+        "password": "Password123!",
+        "full_name": "Isolation Tester",
+    })
+    login = client.post("/api/auth/login", json={
+        "email": "isolation@example.com",
+        "password": "Password123!",
+    })
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    res = client.post(
+        "/api/jobs/search",
+        headers=headers,
+        json={
+            "query": "",
+            "sources": ["adzuna_india", "amazon_jobs_india", "demo_board"],
+            "include_demo": True,
+            "india_only": True,
+            "force_refresh": True,
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    statuses = {s["name"]: s for s in data["source_statuses"]}
+    assert statuses["adzuna_india"]["status"] == "Credentials required"
+    assert statuses["amazon_jobs_india"]["status"] == "Failed"
+    assert statuses["demo_board"]["status"] in {"Working", "Partial"}
+    assert statuses["demo_board"]["valid_jobs"] >= 4
+
+
+def test_same_company_different_job_ids_not_merged(client: TestClient):
+    from app.api.jobs import _find_duplicate_job
+    from app.core.database import SessionLocal
+    from app.integrations.job_sources.base import NormalizedJob
+    from app.models.job import Job
+
+    db = SessionLocal()
+    try:
+        j1 = Job(
+            external_id="google-111",
+            dedup_hash=NormalizedJob(
+                external_id="google-111",
+                title="Software Engineering Intern",
+                company="Google",
+                description="Team A",
+                application_url="https://www.google.com/about/careers/applications/jobs/results/111-swe-intern",
+                source_name="google_careers_india",
+                city="Bengaluru",
+            ).dedup_hash,
+            source_name="google_careers_india",
+            company="Google",
+            title="Software Engineering Intern",
+            location="Bengaluru, India",
+            city="Bengaluru",
+            country="India",
+            is_india_verified=True,
+            description="Team A",
+            application_url="https://www.google.com/about/careers/applications/jobs/results/111-swe-intern",
+        )
+        db.add(j1)
+        db.commit()
+
+        second_posting = NormalizedJob(
+            external_id="google-222",
+            title="Software Engineering Intern",
+            company="Google",
+            description="Team B",
+            application_url="https://www.google.com/about/careers/applications/jobs/results/222-swe-intern",
+            source_name="google_careers_india",
+            city="Bengaluru",
+        )
+        assert _find_duplicate_job(db, second_posting) is None
+
+        cross_source_posting = NormalizedJob(
+            external_id="adzuna-999",
+            title="Software Engineering Intern",
+            company="Google",
+            description="Team A",
+            application_url="https://www.adzuna.in/land/ad/999",
+            source_name="adzuna_india",
+            city="Bengaluru",
+        )
+        assert _find_duplicate_job(db, cross_source_posting) is not None
+    finally:
+        db.close()

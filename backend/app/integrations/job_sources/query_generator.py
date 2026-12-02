@@ -2,24 +2,40 @@ from typing import List, Optional
 
 
 DEFAULT_INDIA_QUERIES: List[str] = [
-    "Cybersecurity Internship India",
-    "Security Analyst Internship India",
-    "SOC Analyst Fresher India",
-    "Information Security Intern India",
-    "Software Engineering Internship India",
-    "Software Engineer Intern India",
-    "Summer Internship India",
-    "Technology Internship India",
-    "Graduate Engineer Trainee India",
-    "Entry Level Software Engineer India",
-    "Cloud Security Internship India",
-    "Application Security Internship India",
-    "Network Security Internship India",
-    "Penetration Testing Internship India",
+    # Cybersecurity roles
+    "Cybersecurity Intern",
+    "Security Analyst Intern",
+    "SOC Analyst Intern",
+    "SOC Analyst Fresher",
+    "Information Security Intern",
+    "Ethical Hacking Intern",
+    "Penetration Testing Intern",
+    "Network Security Intern",
+    "Cloud Security Intern",
+    "Application Security Intern",
+    "Vulnerability Assessment Intern",
+    "Digital Forensics Intern",
+    "Security Engineer Entry Level",
+    # Software, Cloud & Graduate roles
+    "Software Engineering Intern",
+    "Software Developer Intern",
+    "Java Developer Intern",
+    "Python Developer Intern",
+    "Backend Developer Intern",
+    "Cloud Computing Intern",
+    "Network Engineer Intern",
+    "DevSecOps Intern",
+    "Graduate Engineer Trainee",
+    "Entry-Level Software Engineer",
+    # Company-specific India queries
     "Google internship India",
     "Google software engineering intern India",
+    "Google cybersecurity internship India",
+    "Google university graduate jobs India",
     "Microsoft internship India",
     "Amazon internship India",
+    "Flipkart internship India",
+    "Razorpay internship India",
 ]
 
 
@@ -27,7 +43,7 @@ def generate_discovery_queries(
     user_query: str = "",
     profile=None,
     resume=None,
-    max_queries: int = 18,
+    max_queries: int = 32,
 ) -> List[str]:
     """Build broad, non-redundant India search queries from user input, profile, and resume."""
     queries: List[str] = []
@@ -53,32 +69,33 @@ def generate_discovery_queries(
     if profile is not None:
         spec = (getattr(profile, "specialization", "") or "").strip()
         if spec:
+            add(f"{spec} Intern")
             add(f"{spec} Internship India")
             add(f"{spec} Fresher India")
 
-        for role in (getattr(profile, "preferred_roles", None) or [])[:4]:
+        for role in (getattr(profile, "preferred_roles", None) or [])[:5]:
             if role:
                 add(f"{role} India")
 
-        for sk in (getattr(profile, "skills", None) or [])[:5]:
+        for sk in (getattr(profile, "skills", None) or [])[:6]:
             name = getattr(sk, "name", "") or ""
             if name:
-                add(f"{name} Internship India")
+                add(f"{name} Intern")
 
-        for cert in (getattr(profile, "certifications", None) or [])[:2]:
+        for cert in (getattr(profile, "certifications", None) or [])[:3]:
             cname = getattr(cert, "name", "") or ""
             if cname:
                 add(f"{cname} India")
 
-        for proj in (getattr(profile, "projects", None) or [])[:2]:
+        for proj in (getattr(profile, "projects", None) or [])[:3]:
             techs = getattr(proj, "tech_stack", None) or []
             if techs:
                 add(f"{techs[0]} Intern India")
 
     if resume is not None and isinstance(getattr(resume, "parsed_json", None), dict):
-        for sk in (resume.parsed_json.get("skills") or [])[:4]:
+        for sk in (resume.parsed_json.get("skills") or [])[:5]:
             if isinstance(sk, str) and sk.strip():
-                add(f"{sk.strip()} Internship India")
+                add(f"{sk.strip()} Intern India")
 
     for default_q in DEFAULT_INDIA_QUERIES:
         add(default_q)

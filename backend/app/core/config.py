@@ -40,7 +40,8 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
 
     DEMO_MODE: bool = False
-    MAX_JOBS_PER_SYNC: int = 100
+    MAX_JOBS_PER_SYNC: int = 250
+    SEARCH_REQUEST_TIMEOUT_SECONDS: float = 15.0
     ADZUNA_APP_ID: str = ""
     ADZUNA_APP_KEY: str = ""
     RAPIDAPI_KEY: str = ""

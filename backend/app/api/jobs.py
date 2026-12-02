@@ -69,11 +69,25 @@ def _find_duplicate_job(db: Session, item) -> Optional[Job]:
     by_url = db.query(Job).filter(Job.application_url == item.application_url).first()
     if by_url:
         return by_url
+    if item.external_id:
+        by_ext = (
+            db.query(Job)
+            .filter(Job.source_name == item.source_name, Job.external_id == item.external_id)
+            .first()
+        )
+        if by_ext:
+            return by_ext
+    # Cross-source dedup by normalized title + company + city ONLY across different sources,
+    # so distinct postings on the same company board with different IDs/URLs stay separate.
     norm_title = _normalize_title_for_dedup(item.title)
     comp_low = (item.company or "").strip().lower()
     candidates = db.query(Job).filter(Job.company.ilike(comp_low)).all()
     for c in candidates:
-        if _normalize_title_for_dedup(c.title) == norm_title and (c.city.lower() == (item.city or "").lower()):
+        if (
+            c.source_name != item.source_name
+            and _normalize_title_for_dedup(c.title) == norm_title
+            and (c.city.lower() == (item.city or "").lower())
+        ):
             return c
     return None
 
@@ -348,7 +362,7 @@ def browse_jobs_paginated(
     has_deadline: bool = Query(default=False),
     fresher_only: bool = Query(default=False),
     include_expired: bool = Query(default=False),
-    limit: int = Query(default=24, ge=1, le=200),
+    limit: int = Query(default=24, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -545,18 +559,30 @@ async def search_and_discover_jobs(
         cached = None if payload.force_refresh else _search_cache.get(cache_key)
         if cached and (time.time() - cached[0]) < SEARCH_CACHE_TTL_SECONDS:
             completed_at = datetime.now(timezone.utc)
+            cached_meta = cached[1]
             return {
-                "items": cached[1],
+                "items": cached_meta["items"],
+                "pages_retrieved": cached_meta.get("pages_retrieved", 1),
+                "has_more": cached_meta.get("has_more", False),
+                "total_available": cached_meta.get("total_available"),
+                "pagination_note": cached_meta.get("pagination_note", ""),
                 "started_at": started_at.isoformat(),
                 "completed_at": completed_at.isoformat(),
                 "duration_ms": int((time.perf_counter() - t0) * 1000),
                 "from_cache": True,
             }
-        data = await src.fetch_jobs(query=payload.query, limit=payload.limit_per_source)
-        _search_cache[cache_key] = (time.time(), data)
+        fetch_res = await src.fetch_jobs_with_meta(query=payload.query, limit=payload.limit_per_source)
+        cached_payload = {
+            "items": fetch_res.items,
+            "pages_retrieved": fetch_res.pages_retrieved,
+            "has_more": fetch_res.has_more,
+            "total_available": fetch_res.total_available,
+            "pagination_note": fetch_res.pagination_note,
+        }
+        _search_cache[cache_key] = (time.time(), cached_payload)
         completed_at = datetime.now(timezone.utc)
         return {
-            "items": data,
+            **cached_payload,
             "started_at": started_at.isoformat(),
             "completed_at": completed_at.isoformat(),
             "duration_ms": int((time.perf_counter() - t0) * 1000),
@@ -585,7 +611,7 @@ async def search_and_discover_jobs(
             if isinstance(batch_result, Exception):
                 sources_failed += 1
                 err_msg = str(batch_result)[:300]
-                status_label = "Authentication required" if isinstance(batch_result, PermissionError) else "Search failed"
+                status_label = "Credentials required" if isinstance(batch_result, PermissionError) else "Failed"
                 logger.warning("Job source %s failed: %s", src.name, err_msg)
                 if src_rec:
                     src_rec.last_error = err_msg
@@ -594,12 +620,18 @@ async def search_and_discover_jobs(
                     "display_name": src.display_name,
                     "category": reg_def.category if reg_def else "company_career",
                     "search_method": "api_adapter",
+                    "integration_type": "Official career page" if (reg_def and reg_def.reliability_level == "official") else "Automated API",
                     "status": status_label,
                     "count": 0,
+                    "raw_results": 0,
+                    "valid_jobs": 0,
                     "results_returned": 0,
                     "new_discovered": 0,
                     "duplicates": 0,
                     "rejected_india": 0,
+                    "pages_retrieved": 0,
+                    "has_more": False,
+                    "queries_executed": effective_queries[:5],
                     "pagination_status": "error",
                     "started_at": search_started_at.isoformat(),
                     "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -681,18 +713,31 @@ async def search_and_discover_jobs(
                 discovered_count += 1
                 src_new_count += 1
 
+            honest_status = (
+                "No results"
+                if src_india_count == 0
+                else ("Partial" if batch_result.get("has_more") else "Working")
+            )
             source_statuses.append({
                 "name": src.name,
                 "display_name": src.display_name,
                 "category": reg_def.category if reg_def else "company_career",
                 "search_method": "api_adapter",
-                "status": "Search successful",
+                "integration_type": "Official career page" if is_official else "Automated API",
+                "status": honest_status,
                 "count": src_india_count,
+                "raw_results": len(batch),
+                "valid_jobs": src_india_count,
                 "results_returned": len(batch),
                 "new_discovered": src_new_count,
                 "duplicates": src_dup_count,
                 "rejected_india": src_rejected_india,
-                "pagination_status": "limit_reached" if len(batch) >= payload.limit_per_source else "complete",
+                "pages_retrieved": batch_result.get("pages_retrieved", 1),
+                "has_more": batch_result.get("has_more", False),
+                "total_available": batch_result.get("total_available"),
+                "queries_executed": effective_queries[:5],
+                "pagination_note": batch_result.get("pagination_note", ""),
+                "pagination_status": "has_more" if batch_result.get("has_more") else "complete",
                 "started_at": batch_result["started_at"],
                 "completed_at": batch_result["completed_at"],
                 "duration_ms": batch_result["duration_ms"],
@@ -711,8 +756,11 @@ async def search_and_discover_jobs(
                     "display_name": s.display_name,
                     "category": s.category,
                     "search_method": s.search_method,
-                    "status": "Not searched (disabled)",
+                    "integration_type": "External link only" if s.search_method == "direct_search_link" else "Automated API",
+                    "status": "Not searched",
                     "count": 0,
+                    "raw_results": 0,
+                    "valid_jobs": 0,
                     "results_returned": 0,
                     "new_discovered": 0,
                     "duplicates": 0,
@@ -726,8 +774,11 @@ async def search_and_discover_jobs(
                     "display_name": s.display_name,
                     "category": s.category,
                     "search_method": s.search_method,
-                    "status": "External search required",
+                    "integration_type": "External link only",
+                    "status": "External link only",
                     "count": 0,
+                    "raw_results": 0,
+                    "valid_jobs": 0,
                     "results_returned": 0,
                     "new_discovered": 0,
                     "duplicates": 0,

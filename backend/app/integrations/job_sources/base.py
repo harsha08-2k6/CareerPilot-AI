@@ -43,6 +43,15 @@ class NormalizedJob:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+@dataclass
+class FetchResult:
+    items: List[NormalizedJob]
+    pages_retrieved: int = 1
+    has_more: bool = False
+    total_available: Optional[int] = None
+    pagination_note: str = ""
+
+
 class BaseJobSource(ABC):
     name: str
     display_name: str
@@ -51,5 +60,9 @@ class BaseJobSource(ABC):
     is_auto_apply_permitted: bool = False
 
     @abstractmethod
-    async def fetch_jobs(self, query: str = "", limit: int = 20) -> List[NormalizedJob]:
+    async def fetch_jobs(self, query: str = "", limit: int = 200) -> List[NormalizedJob]:
         raise NotImplementedError
+
+    async def fetch_jobs_with_meta(self, query: str = "", limit: int = 200) -> FetchResult:
+        items = await self.fetch_jobs(query=query, limit=limit)
+        return FetchResult(items=items, pages_retrieved=1, has_more=False)

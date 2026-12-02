@@ -11,7 +11,7 @@ class JobSearchRequest(BaseModel):
     include_demo: bool = False
     india_only: bool = True
     force_refresh: bool = False
-    limit_per_source: int = Field(default=100, ge=1, le=250)
+    limit_per_source: int = Field(default=250, ge=1, le=500)
 
 
 class JobMatchResponse(BaseModel):

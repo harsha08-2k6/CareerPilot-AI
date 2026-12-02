@@ -242,7 +242,8 @@ export function DiscoverJobsPage() {
             include_demo: false,
             india_only: true,
             force_refresh: Boolean(opts?.forceRefresh),
-            limit_per_source: 100,
+            sources: opts?.sources || undefined,
+            limit_per_source: 250,
           },
           { timeout: 120000 }
         )
@@ -418,19 +419,21 @@ export function DiscoverJobsPage() {
           {latestSummary.source_statuses?.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-2">
               {latestSummary.source_statuses
-                .filter((st) => st.search_method === "api_adapter" || st.status === "Search successful" || st.status === "Successfully searched" || st.status === "Authentication required" || st.status === "Search failed")
+                .filter((st) => st.search_method === "api_adapter" || ["Working", "Partial", "No results", "Credentials required", "Failed", "Search successful", "Successfully searched", "Authentication required", "Search failed"].includes(st.status))
                 .map((st) => (
                   <Badge
                     key={st.name}
                     variant={
-                      st.status === "Search successful" || st.status === "Successfully searched"
+                      st.status === "Working" || st.status === "Search successful" || st.status === "Successfully searched"
                         ? "success"
-                        : st.status === "Authentication required"
+                        : st.status === "Partial"
+                        ? "info"
+                        : st.status === "Credentials required" || st.status === "Authentication required" || st.status === "No results"
                         ? "warning"
                         : "danger"
                     }
                   >
-                    {st.display_name || st.name}: {st.status} ({st.count})
+                    {st.display_name || st.name}: {st.status} ({st.valid_jobs ?? st.count})
                   </Badge>
                 ))}
             </div>
@@ -501,12 +504,41 @@ export function DiscoverJobsPage() {
                 )}
 
                 <div>
-                  <div className="mb-1.5 font-semibold text-slate-300">Source Coverage ({coverage.length} sources)</div>
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-300">
+                      Automated Sources ({coverage.filter((c) => c.search_method === "api_adapter").length} executed) · External Links ({coverage.filter((c) => c.search_method !== "api_adapter").length} in registry)
+                    </div>
+                    {coverage.some((c) => c.status === "Failed" || c.status === "Credentials required" || c.status === "Search failed") && (
+                      <Button
+                        variant="outline"
+                        onClick={() => {
+                          const failedNames = coverage
+                            .filter((c) => c.status === "Failed" || c.status === "Credentials required" || c.status === "Search failed")
+                            .map((c) => c.name);
+                          discoverMutation.mutate({ forceRefresh: true, sources: failedNames });
+                        }}
+                        disabled={discoverMutation.isPending}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Retry Failed Sources
+                      </Button>
+                    )}
+                  </div>
                   <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
                     {coverage.map((st) => (
                       <div key={st.name} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 px-3 py-2">
                         <div className="min-w-0">
                           <span className="font-semibold text-slate-200">{st.display_name || st.name}</span>
+                          {st.integration_type && (
+                            <span className="ml-2 text-[11px] text-slate-500">[{st.integration_type}]</span>
+                          )}
+                          {(st.pages_retrieved > 0 || st.raw_results > 0 || st.new_discovered > 0 || st.duplicates > 0) && (
+                            <div className="mt-0.5 text-[11px] text-slate-400">
+                              Pages: {st.pages_retrieved || 1} · Raw: {st.raw_results ?? st.results_returned ?? 0} · Valid India: {st.valid_jobs ?? st.count ?? 0} · New: {st.new_discovered ?? 0} · Dups: {st.duplicates ?? 0}
+                              {st.rejected_india ? ` · Rejected (India): ${st.rejected_india}` : ""}
+                              {st.has_more ? " · More results available" : ""}
+                            </div>
+                          )}
                           {st.error && <div className="mt-0.5 text-[11px] text-amber-400">{st.error}</div>}
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -515,11 +547,11 @@ export function DiscoverJobsPage() {
                           )}
                           <Badge
                             variant={
-                              st.status === "Search successful" || st.status === "Successfully searched"
+                              st.status === "Working" || st.status === "Search successful" || st.status === "Successfully searched"
                                 ? "success"
-                                : st.status === "External search required"
+                                : st.status === "Partial" || st.status === "External link only" || st.status === "External search required"
                                 ? "info"
-                                : st.status === "Authentication required"
+                                : st.status === "Credentials required" || st.status === "Authentication required" || st.status === "No results"
                                 ? "warning"
                                 : st.status?.startsWith("Not searched")
                                 ? "default"
@@ -527,7 +559,9 @@ export function DiscoverJobsPage() {
                             }
                           >
                             {st.status}
-                            {st.status === "Search successful" || st.status === "Successfully searched" ? ` – ${st.count} results` : ""}
+                            {(st.status === "Working" || st.status === "Partial" || st.status === "Search successful" || st.status === "Successfully searched")
+                              ? ` – ${st.valid_jobs ?? st.count} valid`
+                              : ""}
                           </Badge>
                         </div>
                       </div>
