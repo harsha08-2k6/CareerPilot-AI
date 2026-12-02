@@ -115,7 +115,7 @@ class GreenhouseIndiaSource(BaseJobSource):
         async with httpx.AsyncClient(timeout=12.0) as client:
             async def fetch_board(slug: str, company_name: str):
                 try:
-                    resp = await client.get(f"{self.base_url}/{slug}/jobs")
+                    resp = await client.get(f"{self.base_url}/{slug}/jobs", params={"content": "true"})
                     if resp.status_code != 200:
                         return []
                     return [(slug, company_name, j) for j in resp.json().get("jobs", [])]
@@ -151,14 +151,15 @@ class GreenhouseIndiaSource(BaseJobSource):
 
             async def fetch_detail(slug: str, company_name: str, item: dict, val):
                 job_id = str(item.get("id", ""))
-                desc = ""
-                try:
-                    async with sem:
-                        r = await client.get(f"{self.base_url}/{slug}/jobs/{job_id}")
-                    if r.status_code == 200:
-                        desc = _strip_html(r.json().get("content", ""))
-                except Exception:
-                    desc = item.get("title", "")
+                desc = _strip_html(item.get("content", ""))
+                if not desc:
+                    try:
+                        async with sem:
+                            r = await client.get(f"{self.base_url}/{slug}/jobs/{job_id}")
+                        if r.status_code == 200:
+                            desc = _strip_html(r.json().get("content", ""))
+                    except Exception:
+                        desc = item.get("title", "")
 
                 title = item.get("title", "Engineering Role")
                 val_full = validate_india_location(val.normalized_location, title=title, description=desc)
@@ -812,24 +813,31 @@ class GoogleCareersIndiaSource(BaseJobSource):
                     if isinstance(item, list) and len(item) > 1 and item[0]:
                         raw_items[str(item[0])] = item
 
-            # Paginate main India listing pages until exhausted or limit reached
-            max_pages = 15 if not (query and query.strip()) else 4
+            # Paginate main India listing pages in parallel batches so Render never times out
+            max_pages = 12 if not (query and query.strip()) else 4
+            page_params = []
             for page_num in range(1, max_pages + 1):
+                p = {"location": "India", "page": str(page_num)}
+                if query and query.strip():
+                    p["q"] = query.strip()
+                page_params.append(p)
+
+            for idx in range(0, len(page_params), 6):
                 if len(raw_items) >= limit:
                     break
-                params = {"location": "India", "page": str(page_num)}
-                if query and query.strip():
-                    params["q"] = query.strip()
-                items, total = await fetch_page(params)
-                if total is not None and not (query and query.strip()):
-                    total_available = total
-                if not items:
-                    break
-                pages_retrieved += 1
-                for item in items:
-                    if isinstance(item, list) and len(item) > 1 and item[0]:
-                        raw_items[str(item[0])] = item
-                if len(items) < 20:
+                chunk = page_params[idx: idx + 6]
+                chunk_results = await asyncio.gather(*(fetch_page(p) for p in chunk))
+                got_any = False
+                for items, total in chunk_results:
+                    if total is not None and not (query and query.strip()):
+                        total_available = total
+                    if items:
+                        got_any = True
+                        pages_retrieved += 1
+                        for item in items:
+                            if isinstance(item, list) and len(item) > 1 and item[0]:
+                                raw_items[str(item[0])] = item
+                if not got_any:
                     break
 
         results: List[NormalizedJob] = []
@@ -934,41 +942,52 @@ class AmazonJobsIndiaSource(BaseJobSource):
             timeout=15.0,
             headers={"User-Agent": "Mozilla/5.0"},
         ) as client:
-            for q_term in queries:
-                if len(raw_jobs) >= limit:
-                    break
-                for offset in (0, 100):
-                    if len(raw_jobs) >= limit:
-                        break
-                    try:
-                        resp = await client.get(
-                            self.base_url,
-                            params={
-                                "base_query": q_term,
-                                "country": "IND",
-                                "result_limit": 100,
-                                "offset": offset,
-                            },
-                        )
-                        if resp.status_code != 200:
-                            break
-                        data = resp.json()
-                        pages_retrieved += 1
-                        hits = data.get("hits")
-                        if isinstance(hits, int):
-                            max_hits = max(max_hits or 0, hits)
-                        batch = data.get("jobs", [])
-                        if not batch:
-                            break
-                        for item in batch:
-                            jid = str(item.get("id_icims") or item.get("id") or "")
-                            if jid:
-                                raw_jobs[jid] = item
-                        if len(batch) < 100:
-                            break
-                    except Exception as exc:
-                        logger.warning("Amazon Jobs fetch failed (%s, offset=%s): %s", q_term, offset, repr(exc))
-                        break
+            async def fetch_amazon_page(q_term: str, offset: int):
+                try:
+                    resp = await client.get(
+                        self.base_url,
+                        params={
+                            "base_query": q_term,
+                            "country": "IND",
+                            "result_limit": 100,
+                            "offset": offset,
+                        },
+                    )
+                    if resp.status_code != 200:
+                        return None
+                    return resp.json()
+                except Exception as exc:
+                    logger.warning("Amazon Jobs fetch failed (%s, offset=%s): %s", q_term, offset, repr(exc))
+                    return None
+
+            tasks = [fetch_amazon_page(q_term, 0) for q_term in queries]
+            first_batches = await asyncio.gather(*tasks)
+            second_tasks = []
+            for q_term, data in zip(queries, first_batches):
+                if not data:
+                    continue
+                pages_retrieved += 1
+                hits = data.get("hits")
+                if isinstance(hits, int):
+                    max_hits = max(max_hits or 0, hits)
+                batch = data.get("jobs", [])
+                for item in batch:
+                    jid = str(item.get("id_icims") or item.get("id") or "")
+                    if jid:
+                        raw_jobs[jid] = item
+                if len(batch) >= 100 and len(raw_jobs) < limit:
+                    second_tasks.append(fetch_amazon_page(q_term, 100))
+
+            if second_tasks and len(raw_jobs) < limit:
+                second_batches = await asyncio.gather(*second_tasks)
+                for data in second_batches:
+                    if not data:
+                        continue
+                    pages_retrieved += 1
+                    for item in data.get("jobs", []):
+                        jid = str(item.get("id_icims") or item.get("id") or "")
+                        if jid:
+                            raw_jobs[jid] = item
 
         results: List[NormalizedJob] = []
         for jid, item in raw_jobs.items():

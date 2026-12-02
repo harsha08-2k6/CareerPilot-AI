@@ -597,7 +597,10 @@ async def search_and_discover_jobs(
                 "duration_ms": int((time.perf_counter() - t0) * 1000),
                 "from_cache": True,
             }
-        fetch_res = await src.fetch_jobs_with_meta(query=payload.query, limit=payload.limit_per_source)
+        fetch_res = await asyncio.wait_for(
+            src.fetch_jobs_with_meta(query=payload.query, limit=payload.limit_per_source),
+            timeout=35.0,
+        )
         cached_payload = {
             "items": fetch_res.items,
             "pages_retrieved": fetch_res.pages_retrieved,
@@ -630,6 +633,18 @@ async def search_and_discover_jobs(
     source_statuses = []
     now = datetime.now(timezone.utc)
     src_map = {s.name: s for s in db.query(JobSource).all()}
+
+    # Preload dedup & source-link indices in 2 queries to avoid thousands of Postgres round-trips
+    existing_jobs_all = db.query(Job).all()
+    hash_map = {j.dedup_hash: j for j in existing_jobs_all if j.dedup_hash}
+    url_map = {j.application_url: j for j in existing_jobs_all if j.application_url}
+    src_ext_map = {(j.source_name, j.external_id): j for j in existing_jobs_all if j.external_id}
+    cross_map: Dict[tuple, Job] = {}
+    for j in existing_jobs_all:
+        ckey = ((j.company or "").strip().lower(), _normalize_title_for_dedup(j.title), (j.city or "").strip().lower())
+        if ckey[0] and ckey[1]:
+            cross_map.setdefault(ckey, j)
+    link_map = {(l.job_id, l.source_name): l for l in db.query(JobSourceLink).all()}
 
     try:
         for src, batch_result in zip(sources, fetched_batches):
@@ -687,13 +702,41 @@ async def search_and_discover_jobs(
                     continue
                 total_fetched += 1
                 src_india_count += 1
-                dup = _find_duplicate_job(db, item)
+                dup = (
+                    hash_map.get(item.dedup_hash)
+                    or url_map.get(item.application_url)
+                    or (src_ext_map.get((item.source_name, item.external_id)) if item.external_id else None)
+                )
+                if not dup:
+                    ckey = ((item.company or "").strip().lower(), _normalize_title_for_dedup(item.title), (item.city or "").strip().lower())
+                    cand = cross_map.get(ckey)
+                    if cand and cand.source_name != item.source_name:
+                        dup = cand
+
                 if dup:
                     src_dup_count += 1
                     total_duplicates += 1
                     if item.description and ("<div>" in (dup.description or "") or "<p>" in (dup.description or "") or "&lt;" in (dup.description or "")):
                         dup.description = item.description
-                    _upsert_source_link(db, dup, item, is_official=is_official)
+                    existing_l = link_map.get((dup.id, item.source_name))
+                    if existing_l:
+                        existing_l.source_url = item.application_url
+                        existing_l.last_verified_at = now
+                    else:
+                        new_l = JobSourceLink(
+                            job_id=dup.id,
+                            source_name=item.source_name,
+                            source_url=item.application_url,
+                            external_id=item.external_id,
+                            is_official=is_official,
+                            last_verified_at=now,
+                        )
+                        db.add(new_l)
+                        link_map[(dup.id, item.source_name)] = new_l
+                    if is_official and item.application_url:
+                        dup.application_url = item.application_url
+                        dup.verification_status = "verified"
+                    dup.last_verified_at = now
                     continue
 
                 job = Job(
@@ -734,11 +777,27 @@ async def search_and_discover_jobs(
                 )
                 db.add(job)
                 db.flush()
+                hash_map[job.dedup_hash] = job
+                url_map[job.application_url] = job
+                if job.external_id:
+                    src_ext_map[(job.source_name, job.external_id)] = job
+                ckey = ((job.company or "").strip().lower(), _normalize_title_for_dedup(job.title), (job.city or "").strip().lower())
+                if ckey[0] and ckey[1]:
+                    cross_map.setdefault(ckey, job)
                 for sk in item.required_skills:
                     db.add(JobSkill(job_id=job.id, skill_name=sk, is_required=True))
                 for sk in item.preferred_skills:
                     db.add(JobSkill(job_id=job.id, skill_name=sk, is_required=False))
-                _upsert_source_link(db, job, item, is_official=is_official)
+                new_l = JobSourceLink(
+                    job_id=job.id,
+                    source_name=item.source_name,
+                    source_url=item.application_url,
+                    external_id=item.external_id,
+                    is_official=is_official,
+                    last_verified_at=now,
+                )
+                db.add(new_l)
+                link_map[(job.id, item.source_name)] = new_l
                 discovered_count += 1
                 src_new_count += 1
 
@@ -850,8 +909,8 @@ async def search_and_discover_jobs(
         logger.exception("Unexpected error saving discovered jobs: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to save discovered jobs.")
 
-    # Stage 2: Resume Matching (independent of Stage 1 discovery)
-    matched_count = await _match_user_jobs(db, current_user)
+    # Stage 2: Resume Matching (independent of Stage 1 discovery; only score unmatched jobs for speed)
+    matched_count = await _match_user_jobs(db, current_user, only_unmatched=True)
 
     active_q = db.query(Job).filter(Job.is_expired.is_(False), Job.is_india_verified.is_(True))
     if not settings.DEMO_MODE:
@@ -968,7 +1027,12 @@ async def search_and_discover_jobs(
     }
 
 
-async def _match_user_jobs(db: Session, user: User, job_ids: Optional[List[str]] = None) -> int:
+async def _match_user_jobs(
+    db: Session,
+    user: User,
+    job_ids: Optional[List[str]] = None,
+    only_unmatched: bool = False,
+) -> int:
     profile = (
         db.query(CandidateProfile)
         .options(
@@ -1003,6 +1067,13 @@ async def _match_user_jobs(db: Session, user: User, job_ids: Optional[List[str]]
         q = q.filter(Job.id.in_(job_ids))
     jobs = q.all()
 
+    existing_map = {
+        m.job_id: m
+        for m in db.query(JobMatch).filter(JobMatch.user_id == user.id).all()
+    }
+    if only_unmatched and not job_ids:
+        jobs = [j for j in jobs if j.id not in existing_map]
+
     matcher = ResumeMatchingService()
     computed = []
     for job in jobs:
@@ -1010,7 +1081,7 @@ async def _match_user_jobs(db: Session, user: User, job_ids: Optional[List[str]]
         computed.append((job.id, res))
 
     for job_id, res in computed:
-        existing = db.query(JobMatch).filter(JobMatch.user_id == user.id, JobMatch.job_id == job_id).first()
+        existing = existing_map.get(job_id)
         if existing:
             for k, v in res.items():
                 setattr(existing, k, v)

@@ -245,7 +245,7 @@ export function DiscoverJobsPage() {
             sources: opts?.sources || undefined,
             limit_per_source: 250,
           },
-          { timeout: 120000 }
+          { timeout: 180000 }
         )
       ).data,
     onSuccess: (data) => {
