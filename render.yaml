@@ -24,7 +24,7 @@ services:
       - key: DEMO_MODE
         value: "false"
       - key: BACKEND_CORS_ORIGINS
-        value: '["http://localhost:5173","https://your-app.vercel.app"]'
+        value: '["http://localhost:5173","https://career-pilot-ai-81kh.vercel.app"]'
 
 databases:
   - name: careerpilot-db
