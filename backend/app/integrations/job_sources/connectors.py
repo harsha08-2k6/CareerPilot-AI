@@ -1,0 +1,677 @@
+import asyncio
+import html
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import List
+
+import httpx
+from bs4 import BeautifulSoup
+
+from app.ai.job_analyzer import JobDescriptionAnalyzer
+from app.core.config import get_settings
+from app.integrations.job_sources.base import BaseJobSource, NormalizedJob
+from app.integrations.job_sources.india_filter import validate_india_location
+
+logger = logging.getLogger(__name__)
+
+
+def _strip_html(html_text: str) -> str:
+    if not html_text:
+        return ""
+    unescaped = html.unescape(html.unescape(html_text))
+    soup = BeautifulSoup(unescaped, "html.parser")
+    text = soup.get_text(separator="\n", strip=True)
+    text = text.replace("\xa0", " ")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _infer_category(title: str) -> str:
+    t = (title or "").lower()
+    if any(k in t for k in ("security", "soc", "infosec", "pentest", "appsec", "vulnerability", "forensics", "devsecops", "cyber")):
+        return "Cybersecurity"
+    if any(k in t for k in ("data", "analytics", "ml", "ai", "machine learning")):
+        return "Data & AI"
+    if any(k in t for k in ("cloud", "devops", "sre", "infrastructure")):
+        return "Cloud & DevOps"
+    if any(k in t for k in ("software", "developer", "engineer", "backend", "frontend", "full stack", "java", "python")):
+        return "Software Engineering"
+    return "Other"
+
+
+class GreenhouseIndiaSource(BaseJobSource):
+    """Official Greenhouse public job board APIs for cybersecurity, MNCs, and Indian startups hiring in India."""
+
+    name = "greenhouse_india"
+    display_name = "Official Company Boards (Greenhouse India)"
+    source_type = "api"
+    base_url = "https://boards-api.greenhouse.io/v1/boards"
+    is_auto_apply_permitted = False
+
+    BOARDS = [
+        ("zscaler", "Zscaler"),
+        ("okta", "Okta"),
+        ("rubrik", "Rubrik"),
+        ("elastic", "Elastic"),
+        ("databricks", "Databricks"),
+        ("stripe", "Stripe"),
+        ("mongodb", "MongoDB"),
+        ("coinbase", "Coinbase"),
+        ("groww", "Groww"),
+        ("airbnb", "Airbnb"),
+        ("figma", "Figma"),
+    ]
+
+    PRIORITY_KEYWORDS = (
+        "intern", "cybersecurity", "security", "soc", "infosec", "appsec",
+        "pentest", "vulnerability", "devsecops", "software", "engineer",
+        "developer", "data", "ai", "ml", "cloud", "devops", "python", "java",
+        "graduate", "trainee", "fresher", "analyst",
+    )
+
+    async def fetch_jobs(self, query: str = "", limit: int = 40) -> List[NormalizedJob]:
+        analyzer = JobDescriptionAnalyzer()
+        candidates = []
+
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            async def fetch_board(slug: str, company_name: str):
+                try:
+                    resp = await client.get(f"{self.base_url}/{slug}/jobs")
+                    if resp.status_code != 200:
+                        return []
+                    return [(slug, company_name, j) for j in resp.json().get("jobs", [])]
+                except Exception as exc:
+                    logger.warning("Greenhouse board %s fetch failed: %s", slug, exc)
+                    return []
+
+            batches = await asyncio.gather(*(fetch_board(s, c) for s, c in self.BOARDS))
+            q_low = query.lower().strip()
+
+            for batch in batches:
+                for slug, company_name, item in batch:
+                    title = item.get("title", "")
+                    title_low = title.lower()
+                    loc_name = (item.get("location") or {}).get("name", "")
+                    val = validate_india_location(loc_name, title=title)
+                    if not val.is_india_verified:
+                        continue
+                    if q_low and q_low not in title_low and q_low not in company_name.lower():
+                        continue
+                    candidates.append((slug, company_name, item, val))
+
+            # Prioritize internships, cybersecurity, and engineering roles first while still discovering broadly
+            candidates.sort(
+                key=lambda x: (
+                    0 if "intern" in x[2].get("title", "").lower() else 1,
+                    0 if any(k in x[2].get("title", "").lower() for k in ("security", "cyber", "soc", "infosec", "fresher", "graduate")) else 1,
+                    0 if any(k in x[2].get("title", "").lower() for k in self.PRIORITY_KEYWORDS) else 1,
+                )
+            )
+            selected = candidates[:limit]
+
+            async def fetch_detail(slug: str, company_name: str, item: dict, val):
+                job_id = str(item.get("id", ""))
+                desc = ""
+                try:
+                    r = await client.get(f"{self.base_url}/{slug}/jobs/{job_id}")
+                    if r.status_code == 200:
+                        desc = _strip_html(r.json().get("content", ""))
+                except Exception:
+                    desc = item.get("title", "")
+
+                title = item.get("title", "Engineering Role")
+                val_full = validate_india_location(val.normalized_location, title=title, description=desc)
+                if not val_full.is_india_verified:
+                    return None
+
+                analyzed = await analyzer.analyze(title, desc)
+                posted = None
+                if item.get("updated_at"):
+                    try:
+                        posted = datetime.fromisoformat(item["updated_at"])
+                    except ValueError:
+                        posted = None
+
+                return NormalizedJob(
+                    external_id=f"{slug}-{job_id}",
+                    title=title,
+                    company=company_name,
+                    description=desc or title,
+                    application_url=item.get("absolute_url", f"https://boards.greenhouse.io/{slug}/jobs/{job_id}"),
+                    source_name=self.name,
+                    location=val_full.normalized_location,
+                    country=val_full.country,
+                    state=val_full.state,
+                    city=val_full.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode="remote" if "remote" in (item.get("location") or {}).get("name", "").lower() else analyzed.get("work_mode", "onsite"),
+                    opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                    required_experience=analyzed.get("required_experience", ""),
+                    internship_duration=analyzed.get("internship_duration", ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    minimum_qualification=analyzed.get("minimum_qualification", ""),
+                    graduation_year_min=analyzed.get("graduation_year_min"),
+                    graduation_year_max=analyzed.get("graduation_year_max"),
+                    posted_at=posted,
+                    verification_status="verified",
+                    is_demo=False,
+                )
+
+            detailed = await asyncio.gather(*(fetch_detail(s, c, it, v) for s, c, it, v in selected))
+            return [j for j in detailed if j is not None]
+
+
+class LeverIndiaSource(BaseJobSource):
+    """Official Lever public postings API for Indian tech & fintech companies."""
+
+    name = "lever_india"
+    display_name = "Official Company Boards (Lever India)"
+    source_type = "api"
+    base_url = "https://api.lever.co/v0/postings"
+    is_auto_apply_permitted = False
+
+    BOARDS = [
+        ("meesho", "Meesho"),
+        ("paytm", "Paytm"),
+        ("cred", "CRED"),
+        ("spotify", "Spotify"),
+    ]
+
+    async def fetch_jobs(self, query: str = "", limit: int = 30) -> List[NormalizedJob]:
+        analyzer = JobDescriptionAnalyzer()
+        results: List[NormalizedJob] = []
+        q_low = query.lower().strip()
+
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            async def fetch_board(slug: str, company_name: str):
+                try:
+                    resp = await client.get(f"{self.base_url}/{slug}", params={"mode": "json"})
+                    if resp.status_code != 200:
+                        return []
+                    return [(slug, company_name, j) for j in resp.json()]
+                except Exception as exc:
+                    logger.warning("Lever board %s fetch failed: %s", slug, exc)
+                    return []
+
+            batches = await asyncio.gather(*(fetch_board(s, c) for s, c in self.BOARDS))
+            candidates = []
+            for batch in batches:
+                for slug, company_name, item in batch:
+                    title = item.get("text", "")
+                    cats = item.get("categories") or {}
+                    loc_name = cats.get("location", "") or cats.get("allLocations", [""])[0] if isinstance(cats.get("allLocations"), list) else cats.get("location", "")
+                    val = validate_india_location(loc_name, title=title)
+                    if not val.is_india_verified:
+                        continue
+                    if q_low and q_low not in title.lower() and q_low not in company_name.lower():
+                        continue
+                    candidates.append((slug, company_name, item, val))
+
+            candidates.sort(
+                key=lambda x: (
+                    0 if "intern" in x[2].get("text", "").lower() else 1,
+                    0 if any(k in x[2].get("text", "").lower() for k in ("security", "software", "data", "engineer", "developer")) else 1,
+                )
+            )
+            for slug, company_name, item, val in candidates[:limit]:
+                title = item.get("text", "Engineering Role")
+                desc = _strip_html(item.get("description", "") or item.get("descriptionPlain", ""))
+                analyzed = await analyzer.analyze(title, desc)
+                posted = None
+                if item.get("createdAt"):
+                    try:
+                        posted = datetime.fromtimestamp(item["createdAt"] / 1000.0, tz=timezone.utc)
+                    except Exception:
+                        posted = None
+                results.append(
+                    NormalizedJob(
+                        external_id=f"lever-{slug}-{item.get('id', '')}",
+                        title=title,
+                        company=company_name,
+                        description=desc or title,
+                        application_url=item.get("hostedUrl", f"https://jobs.lever.co/{slug}"),
+                        source_name=self.name,
+                        location=val.normalized_location,
+                        country=val.country,
+                        state=val.state,
+                        city=val.city,
+                        is_india_verified=True,
+                        job_category=_infer_category(title),
+                        work_mode=analyzed.get("work_mode", "onsite"),
+                        opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                        required_experience=analyzed.get("required_experience", ""),
+                        internship_duration=analyzed.get("internship_duration", ""),
+                        required_skills=analyzed.get("required_skills", []),
+                        preferred_skills=analyzed.get("preferred_skills", []),
+                        minimum_qualification=analyzed.get("minimum_qualification", ""),
+                        graduation_year_min=analyzed.get("graduation_year_min"),
+                        graduation_year_max=analyzed.get("graduation_year_max"),
+                        posted_at=posted,
+                        verification_status="verified",
+                        is_demo=False,
+                    )
+                )
+        return results
+
+
+class AdzunaIndiaSource(BaseJobSource):
+    """Official Adzuna India API (requires ADZUNA_APP_ID & ADZUNA_APP_KEY in .env)."""
+
+    name = "adzuna_india"
+    display_name = "Adzuna India API"
+    source_type = "api"
+    base_url = "https://api.adzuna.com/v1/api/jobs/in/search/1"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 25) -> List[NormalizedJob]:
+        settings = get_settings()
+        if not settings.ADZUNA_APP_ID or not settings.ADZUNA_APP_KEY:
+            raise PermissionError("Authentication required: set ADZUNA_APP_ID and ADZUNA_APP_KEY in .env.")
+
+        analyzer = JobDescriptionAnalyzer()
+        queries = [query] if query.strip() else ["cybersecurity intern", "software developer intern", "security analyst fresher"]
+        results: List[NormalizedJob] = []
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            for q in queries:
+                resp = await client.get(
+                    self.base_url,
+                    params={
+                        "app_id": settings.ADZUNA_APP_ID,
+                        "app_key": settings.ADZUNA_APP_KEY,
+                        "what": q,
+                        "results_per_page": min(20, limit),
+                    },
+                )
+                resp.raise_for_status()
+                for item in resp.json().get("results", []):
+                    title = item.get("title", "")
+                    desc = _strip_html(item.get("description", ""))
+                    raw_loc = (item.get("location") or {}).get("display_name", "India")
+                    val = validate_india_location(raw_loc, title=title, description=desc)
+                    if not val.is_india_verified:
+                        continue
+                    analyzed = await analyzer.analyze(title, desc)
+                    results.append(
+                        NormalizedJob(
+                            external_id=str(item.get("id", "")),
+                            title=title,
+                            company=(item.get("company") or {}).get("display_name", "Unknown"),
+                            description=desc,
+                            application_url=item.get("redirect_url", "https://www.adzuna.in"),
+                            source_name=self.name,
+                            location=val.normalized_location,
+                            country=val.country,
+                            state=val.state,
+                            city=val.city,
+                            is_india_verified=True,
+                            job_category=_infer_category(title),
+                            work_mode=analyzed.get("work_mode", "onsite"),
+                            opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                            required_experience=analyzed.get("required_experience", ""),
+                            required_skills=analyzed.get("required_skills", []),
+                            preferred_skills=analyzed.get("preferred_skills", []),
+                            verification_status="verified",
+                            is_demo=False,
+                        )
+                    )
+        return results[:limit]
+
+
+class JSearchRapidAPISource(BaseJobSource):
+    """JSearch RapidAPI aggregator for LinkedIn/Indeed/Glassdoor India (requires RAPIDAPI_KEY)."""
+
+    name = "jsearch_india"
+    display_name = "JSearch India (LinkedIn/Indeed/Glassdoor API)"
+    source_type = "api"
+    base_url = "https://jsearch.p.rapidapi.com/search"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 25) -> List[NormalizedJob]:
+        settings = get_settings()
+        if not settings.RAPIDAPI_KEY:
+            raise PermissionError("Authentication required: set RAPIDAPI_KEY in .env.")
+
+        analyzer = JobDescriptionAnalyzer()
+        q = f"{query} India".strip() if query.strip() else "Cybersecurity OR Software Intern India"
+        results: List[NormalizedJob] = []
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                self.base_url,
+                headers={"X-RapidAPI-Key": settings.RAPIDAPI_KEY, "X-RapidAPI-Host": "jsearch.p.rapidapi.com"},
+                params={"query": q, "page": "1", "num_pages": "1", "country": "in"},
+            )
+            resp.raise_for_status()
+            for item in resp.json().get("data", [])[:limit]:
+                title = item.get("job_title", "")
+                desc = _strip_html(item.get("job_description", ""))
+                raw_loc = ", ".join(filter(None, [item.get("job_city"), item.get("job_state"), item.get("job_country") or "India"]))
+                val = validate_india_location(raw_loc, title=title, description=desc)
+                if not val.is_india_verified:
+                    continue
+                analyzed = await analyzer.analyze(title, desc)
+                results.append(
+                    NormalizedJob(
+                        external_id=str(item.get("job_id", "")),
+                        title=title,
+                        company=item.get("employer_name", "Unknown"),
+                        company_logo=item.get("employer_logo") or "",
+                        description=desc,
+                        application_url=item.get("job_apply_link", ""),
+                        source_name=self.name,
+                        location=val.normalized_location,
+                        country=val.country,
+                        state=val.state,
+                        city=val.city,
+                        is_india_verified=True,
+                        job_category=_infer_category(title),
+                        work_mode="remote" if item.get("job_is_remote") else analyzed.get("work_mode", "onsite"),
+                        opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                        required_skills=analyzed.get("required_skills", []),
+                        preferred_skills=analyzed.get("preferred_skills", []),
+                        verification_status="verified",
+                        is_demo=False,
+                    )
+                )
+        return results
+
+
+class RemotiveSource(BaseJobSource):
+    name = "remotive"
+    display_name = "Remotive Public API (India Verified)"
+    source_type = "api"
+    base_url = "https://remotive.com/api/remote-jobs"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 20) -> List[NormalizedJob]:
+        params = {"limit": 50}
+        if query:
+            params["search"] = query
+        analyzer = JobDescriptionAnalyzer()
+        results: List[NormalizedJob] = []
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.get(self.base_url, params=params)
+                resp.raise_for_status()
+                jobs_data = resp.json().get("jobs", [])
+        except Exception as exc:
+            logger.warning("Remotive API fetch failed: %s", exc)
+            return []
+
+        for item in jobs_data:
+            desc = _strip_html(item.get("description", ""))
+            title = item.get("title", "Software Role")
+            raw_loc = item.get("candidate_required_location", "")
+            val = validate_india_location(raw_loc, title=title, description=desc)
+            if not val.is_india_verified:
+                continue
+
+            analyzed = await analyzer.analyze(title, desc)
+            posted = None
+            if item.get("publication_date"):
+                try:
+                    posted = datetime.fromisoformat(item["publication_date"].replace("Z", "+00:00"))
+                except ValueError:
+                    posted = None
+            results.append(
+                NormalizedJob(
+                    external_id=str(item.get("id", "")),
+                    title=title,
+                    company=item.get("company_name", "Unknown"),
+                    company_logo=item.get("company_logo") or "",
+                    description=desc,
+                    application_url=item.get("url", "https://remotive.com"),
+                    source_name=self.name,
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode="remote",
+                    opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                    required_experience=analyzed.get("required_experience", ""),
+                    internship_duration=analyzed.get("internship_duration", ""),
+                    compensation=item.get("salary", "") or "",
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    minimum_qualification=analyzed.get("minimum_qualification", ""),
+                    graduation_year_min=analyzed.get("graduation_year_min"),
+                    graduation_year_max=analyzed.get("graduation_year_max"),
+                    posted_at=posted,
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+
+class ArbeitnowSource(BaseJobSource):
+    name = "arbeitnow"
+    display_name = "Arbeitnow Public API (India Verified)"
+    source_type = "api"
+    base_url = "https://www.arbeitnow.com/api/job-board-api"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 20) -> List[NormalizedJob]:
+        analyzer = JobDescriptionAnalyzer()
+        results: List[NormalizedJob] = []
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.get(self.base_url)
+                resp.raise_for_status()
+                jobs_data = resp.json().get("data", [])
+        except Exception as exc:
+            logger.warning("Arbeitnow API fetch failed: %s", exc)
+            return []
+
+        q_low = query.lower().strip()
+        for item in jobs_data:
+            if q_low:
+                hay = f"{item.get('title', '')} {item.get('description', '')} {' '.join(item.get('tags', []))}".lower()
+                if q_low not in hay:
+                    continue
+            desc = _strip_html(item.get("description", ""))
+            title = item.get("title", "Engineering Role")
+            raw_loc = item.get("location", "")
+            val = validate_india_location(raw_loc, title=title, description=desc)
+            if not val.is_india_verified:
+                continue
+
+            analyzed = await analyzer.analyze(title, desc)
+            results.append(
+                NormalizedJob(
+                    external_id=str(item.get("slug", "")),
+                    title=title,
+                    company=item.get("company_name", "Unknown"),
+                    description=desc,
+                    application_url=item.get("url", "https://www.arbeitnow.com"),
+                    source_name=self.name,
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode="remote" if item.get("remote") else "onsite",
+                    opportunity_type=analyzed.get("opportunity_type", "full_time"),
+                    required_experience=analyzed.get("required_experience", ""),
+                    internship_duration=analyzed.get("internship_duration", ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    minimum_qualification=analyzed.get("minimum_qualification", ""),
+                    graduation_year_min=analyzed.get("graduation_year_min"),
+                    graduation_year_max=analyzed.get("graduation_year_max"),
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+
+class DemoJobSource(BaseJobSource):
+    """Offline test-only India job fixtures (disabled in production when DEMO_MODE=false)."""
+
+    name = "demo_board"
+    display_name = "Test Fixtures (India)"
+    source_type = "demo"
+    base_url = "https://demo.careerpilot.local"
+    is_auto_apply_permitted = True
+
+    async def fetch_jobs(self, query: str = "", limit: int = 20) -> List[NormalizedJob]:
+        now = datetime.now(timezone.utc)
+        catalog = [
+            NormalizedJob(
+                external_id="demo-de-intern-01",
+                title="Data Engineering Intern (Summer 2027)",
+                company="DataFlow Systems India",
+                description=(
+                    "Join our Data Platform team in Bengaluru as a Data Engineering Intern. Build ETL/ELT pipelines "
+                    "using Python, SQL, PySpark, Apache Airflow, and PostgreSQL on AWS. Open to B.Tech/B.E. Computer Science "
+                    "students graduating in 2027 or 2028."
+                ),
+                application_url="https://demo.careerpilot.local/apply/demo-de-intern-01",
+                source_name=self.name,
+                location="Bengaluru, India",
+                country="India",
+                state="Karnataka",
+                city="Bengaluru",
+                is_india_verified=True,
+                job_category="Data & AI",
+                work_mode="hybrid",
+                opportunity_type="internship",
+                required_experience="Fresher / Student",
+                internship_duration="6 months",
+                compensation="INR 45,000 / month",
+                stipend_numeric=45000,
+                required_skills=["Python", "SQL", "PostgreSQL", "PySpark"],
+                preferred_skills=["Airflow", "AWS", "Docker", "dbt"],
+                minimum_qualification="B.Tech / B.E. in Computer Science",
+                graduation_year_min=2027,
+                graduation_year_max=2028,
+                posted_at=now - timedelta(days=2),
+                deadline_at=now + timedelta(days=21),
+                verification_status="demo",
+                is_demo=True,
+            ),
+            NormalizedJob(
+                external_id="demo-ai-intern-02",
+                title="AI / ML Engineering Intern",
+                company="NeuralForge Labs India",
+                description=(
+                    "Work on LLM evaluation, RAG pipelines, and vector search using Python, FastAPI, PyTorch, and PostgreSQL. "
+                    "Remote within India for 3rd-year B.Tech CSE students."
+                ),
+                application_url="https://demo.careerpilot.local/apply/demo-ai-intern-02",
+                source_name=self.name,
+                location="Remote, India",
+                country="India",
+                city="",
+                is_india_verified=True,
+                job_category="Data & AI",
+                work_mode="remote",
+                opportunity_type="internship",
+                required_experience="Fresher / Student",
+                internship_duration="3-6 months",
+                compensation="INR 50,000 / month",
+                stipend_numeric=50000,
+                required_skills=["Python", "FastAPI", "Machine Learning", "SQL"],
+                preferred_skills=["PyTorch", "Docker", "LLM", "RAG"],
+                minimum_qualification="B.Tech in CS/AI/Data Science",
+                graduation_year_min=2027,
+                graduation_year_max=2028,
+                posted_at=now - timedelta(days=1),
+                deadline_at=now + timedelta(days=18),
+                verification_status="demo",
+                is_demo=True,
+            ),
+            NormalizedJob(
+                external_id="demo-swe-intern-03",
+                title="Software Engineering Intern (Backend)",
+                company="CloudScale Technologies India",
+                description=(
+                    "Build high-throughput REST APIs and microservices in Hyderabad with Python (FastAPI), PostgreSQL, Redis, and Docker. "
+                    "Open to 2027 graduates pursuing B.Tech in Computer Science."
+                ),
+                application_url="https://demo.careerpilot.local/apply/demo-swe-intern-03",
+                source_name=self.name,
+                location="Hyderabad, India",
+                country="India",
+                state="Telangana",
+                city="Hyderabad",
+                is_india_verified=True,
+                job_category="Software Engineering",
+                work_mode="onsite",
+                opportunity_type="internship",
+                required_experience="Fresher / Student",
+                internship_duration="6 months",
+                compensation="INR 40,000 / month",
+                stipend_numeric=40000,
+                required_skills=["Python", "FastAPI", "PostgreSQL", "Docker"],
+                preferred_skills=["Redis", "Kubernetes", "React", "TypeScript"],
+                minimum_qualification="B.Tech / B.E. CSE",
+                graduation_year_min=2027,
+                graduation_year_max=2027,
+                posted_at=now - timedelta(days=3),
+                deadline_at=now + timedelta(days=14),
+                verification_status="demo",
+                is_demo=True,
+            ),
+            NormalizedJob(
+                external_id="demo-get-2025-ineligible",
+                title="Graduate Engineer Trainee (2025 Batch Only)",
+                company="EnterpriseCore India",
+                description=(
+                    "Full-time Graduate Engineer Trainee role in Chennai strictly for 2025 graduated batch. Requires Java, Spring Boot, and Oracle."
+                ),
+                application_url="https://demo.careerpilot.local/apply/demo-get-2025-ineligible",
+                source_name=self.name,
+                location="Chennai, India",
+                country="India",
+                state="Tamil Nadu",
+                city="Chennai",
+                is_india_verified=True,
+                job_category="Software Engineering",
+                work_mode="onsite",
+                opportunity_type="fresher",
+                required_experience="0-1 years (2025 Batch)",
+                compensation="INR 8,00,000 / year",
+                stipend_numeric=66000,
+                required_skills=["Java", "Spring Boot", "SQL", "Oracle"],
+                preferred_skills=["Docker", "Microservices"],
+                minimum_qualification="B.Tech 2025 Graduate",
+                graduation_year_min=2025,
+                graduation_year_max=2025,
+                posted_at=now - timedelta(days=5),
+                deadline_at=now + timedelta(days=10),
+                verification_status="demo",
+                is_demo=True,
+            ),
+        ]
+
+        q = query.lower().strip()
+        if q:
+            catalog = [
+                j for j in catalog
+                if q in j.title.lower() or q in j.description.lower() or any(q in s.lower() for s in j.required_skills)
+            ]
+        return catalog[:limit]
+
+
+def get_registered_sources(include_demo: bool = False) -> List[BaseJobSource]:
+    sources: List[BaseJobSource] = [
+        GreenhouseIndiaSource(),
+        LeverIndiaSource(),
+        AdzunaIndiaSource(),
+        JSearchRapidAPISource(),
+        RemotiveSource(),
+        ArbeitnowSource(),
+    ]
+    if include_demo:
+        sources.append(DemoJobSource())
+    return sources
