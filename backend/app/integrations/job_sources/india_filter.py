@@ -125,6 +125,7 @@ def validate_india_location(
     has_india_in_loc = bool(
         matched_city
         or re.search(r"(?<![a-z])india(?![a-z])", loc_low)
+        or re.search(r"(?:,\s*|\b)(?:in|ind)\b$", loc_low)
         or any(re.search(rf"(?<![a-z]){re.escape(st)}(?![a-z])", loc_low) for st in INDIAN_STATES)
     )
 
@@ -142,6 +143,20 @@ def validate_india_location(
             norm = f"{norm}, India"
         state = CITY_TO_STATE.get(matched_city, "")
         return IndiaLocationValidation(True, "India", matched_city, norm, state=state)
+
+    # Remote / APAC jobs explicitly open to India-based candidates in description or title
+    is_generic_remote = any(
+        k in loc_low for k in ("remote", "work from home", "wfh", "anywhere", "apac", "asia")
+    )
+    india_remote_patterns = (
+        r"remote\s+(?:in|within|from)\s+india",
+        r"(?:open|available)\s+to\s+(?:candidates\s+in\s+)?india",
+        r"india[-\s]?based\s+candidates",
+        r"work\s+from\s+home\s*[-–,]?\s*india",
+        r"location\s*:\s*[^.\n]*\bindia\b",
+    )
+    if is_generic_remote and not has_non_india_in_loc and any(re.search(p, combined_low) for p in india_remote_patterns):
+        return IndiaLocationValidation(True, "India", "", "Remote, India", state="")
 
     # Ambiguous remote (e.g. "Remote", "Anywhere", "Worldwide") without explicit India mention -> exclude
     return IndiaLocationValidation(

@@ -14,6 +14,7 @@ from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.integrations.job_sources.connectors import get_registered_sources
+from app.integrations.job_sources.query_generator import generate_discovery_queries
 from app.integrations.job_sources.registry import REGISTRY_MAP, sync_registry_to_db
 from app.models.automation import AutomationSetting
 from app.models.job import Job, JobMatch, JobSearchHistory, JobSearchTask, JobSkill, JobSource, JobSourceLink
@@ -235,6 +236,98 @@ def get_search_history(current_user: User = Depends(get_current_user), db: Sessi
     )
 
 
+@router.get("/diagnostics")
+def get_search_diagnostics(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Return latest search coverage, rejection counts, and sync timestamps for debugging."""
+    db_sources = sync_registry_to_db(db)
+    latest_history = (
+        db.query(JobSearchHistory)
+        .filter(JobSearchHistory.user_id == current_user.id)
+        .order_by(JobSearchHistory.created_at.desc())
+        .first()
+    )
+    latest_task = (
+        db.query(JobSearchTask)
+        .filter(JobSearchTask.user_id == current_user.id)
+        .order_by(JobSearchTask.created_at.desc())
+        .first()
+    )
+    settings = get_settings()
+    active_q = db.query(Job).filter(Job.is_expired.is_(False), Job.is_india_verified.is_(True))
+    if not settings.DEMO_MODE:
+        active_q = active_q.filter(Job.is_demo.is_(False))
+    total_active_india = active_q.count()
+
+    source_coverage = []
+    history_status_map = {}
+    if latest_history and isinstance(latest_history.source_statuses, list):
+        history_status_map = {s.get("name"): s for s in latest_history.source_statuses if isinstance(s, dict)}
+
+    for src in db_sources:
+        hist = history_status_map.get(src.name)
+        if hist:
+            source_coverage.append(hist)
+        elif not src.is_active:
+            source_coverage.append({
+                "name": src.name,
+                "display_name": src.display_name,
+                "category": src.category,
+                "search_method": src.search_method,
+                "status": "Not searched (disabled)",
+                "count": 0,
+                "new_discovered": 0,
+                "duplicates": 0,
+                "rejected_india": 0,
+                "error": "",
+            })
+        elif src.search_method == "direct_search_link":
+            source_coverage.append({
+                "name": src.name,
+                "display_name": src.display_name,
+                "category": src.category,
+                "search_method": src.search_method,
+                "status": "External search required",
+                "count": 0,
+                "new_discovered": 0,
+                "duplicates": 0,
+                "rejected_india": 0,
+                "error": "",
+            })
+        else:
+            source_coverage.append({
+                "name": src.name,
+                "display_name": src.display_name,
+                "category": src.category,
+                "search_method": src.search_method,
+                "status": "Not searched yet",
+                "count": 0,
+                "new_discovered": 0,
+                "duplicates": 0,
+                "rejected_india": 0,
+                "error": src.last_error or "",
+            })
+
+    task_meta = latest_task.result_summary if (latest_task and isinstance(latest_task.result_summary, dict)) else {}
+    return {
+        "last_successful_sync": latest_history.created_at if latest_history else None,
+        "query": latest_history.query if latest_history else "",
+        "queries_used": task_meta.get("queries_used", []),
+        "total_active_india_jobs": total_active_india,
+        "sources_checked": latest_history.sources_checked if latest_history else 0,
+        "sources_succeeded": latest_history.sources_succeeded if latest_history else 0,
+        "sources_failed": latest_history.sources_failed if latest_history else 0,
+        "opportunities_found": latest_history.opportunities_found if latest_history else 0,
+        "new_discovered": task_meta.get("discovered", 0),
+        "duplicates": task_meta.get("duplicates", 0),
+        "rejected_india": task_meta.get("rejected_india", 0),
+        "rejected_eligibility": task_meta.get("rejected_eligibility", 0),
+        "rejected_resume": task_meta.get("rejected_resume", 0),
+        "cache_ttl_seconds": SEARCH_CACHE_TTL_SECONDS,
+        "summary_text": latest_history.summary_text if latest_history else "No search run yet.",
+        "source_coverage": source_coverage,
+    }
+
+
 @router.get("/browse", response_model=JobBrowseResponse)
 def browse_jobs_paginated(
     q: Optional[str] = Query(default=None),
@@ -255,7 +348,7 @@ def browse_jobs_paginated(
     has_deadline: bool = Query(default=False),
     fresher_only: bool = Query(default=False),
     include_expired: bool = Query(default=False),
-    limit: int = Query(default=24, ge=1, le=100),
+    limit: int = Query(default=24, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -408,6 +501,33 @@ async def search_and_discover_jobs(
     else:
         sources = [s for s in sources if s.name in active_names or s.name == "demo_board"]
 
+    # Build broad profile-aware queries for diagnostics & multi-query sources
+    if payload.queries:
+        effective_queries = [q.strip() for q in payload.queries if q and q.strip()]
+    else:
+        user_profile = (
+            db.query(CandidateProfile)
+            .options(
+                joinedload(CandidateProfile.skills),
+                joinedload(CandidateProfile.projects),
+                joinedload(CandidateProfile.certifications),
+            )
+            .filter(CandidateProfile.user_id == current_user.id)
+            .first()
+        )
+        user_resume = (
+            db.query(Resume)
+            .filter(Resume.user_id == current_user.id)
+            .order_by(Resume.is_primary.desc(), Resume.created_at.desc())
+            .first()
+        )
+        effective_queries = generate_discovery_queries(
+            user_query=payload.query,
+            profile=user_profile,
+            resume=user_resume,
+        )
+
+    search_started_at = datetime.now(timezone.utc)
     task_rec = JobSearchTask(
         user_id=current_user.id,
         status="running",
@@ -417,15 +537,31 @@ async def search_and_discover_jobs(
     db.add(task_rec)
     _commit_with_retry(db)
 
-    # Stage 1: Fetch from external API adapters (with 3-min cache) BEFORE holding any DB write transaction
+    # Stage 1: Fetch from external API adapters (with 3-min cache unless force_refresh=True)
     async def fetch_with_cache(src):
+        started_at = datetime.now(timezone.utc)
+        t0 = time.perf_counter()
         cache_key = f"{src.name}|{payload.query.strip().lower()}|{payload.limit_per_source}"
-        cached = _search_cache.get(cache_key)
+        cached = None if payload.force_refresh else _search_cache.get(cache_key)
         if cached and (time.time() - cached[0]) < SEARCH_CACHE_TTL_SECONDS:
-            return cached[1]
+            completed_at = datetime.now(timezone.utc)
+            return {
+                "items": cached[1],
+                "started_at": started_at.isoformat(),
+                "completed_at": completed_at.isoformat(),
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "from_cache": True,
+            }
         data = await src.fetch_jobs(query=payload.query, limit=payload.limit_per_source)
         _search_cache[cache_key] = (time.time(), data)
-        return data
+        completed_at = datetime.now(timezone.utc)
+        return {
+            "items": data,
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat(),
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+            "from_cache": False,
+        }
 
     fetched_batches = await asyncio.gather(
         *(fetch_with_cache(src) for src in sources),
@@ -434,6 +570,8 @@ async def search_and_discover_jobs(
 
     discovered_count = 0
     total_fetched = 0
+    total_duplicates = 0
+    total_rejected_india = 0
     sources_succeeded = 0
     sources_failed = 0
     source_statuses = []
@@ -441,40 +579,59 @@ async def search_and_discover_jobs(
     src_map = {s.name: s for s in db.query(JobSource).all()}
 
     try:
-        for src, batch in zip(sources, fetched_batches):
+        for src, batch_result in zip(sources, fetched_batches):
             src_rec = src_map.get(src.name)
-            if isinstance(batch, Exception):
+            reg_def = REGISTRY_MAP.get(src.name)
+            if isinstance(batch_result, Exception):
                 sources_failed += 1
-                err_msg = str(batch)[:300]
-                status_label = "Authentication required" if isinstance(batch, PermissionError) else "Search unavailable"
+                err_msg = str(batch_result)[:300]
+                status_label = "Authentication required" if isinstance(batch_result, PermissionError) else "Search failed"
                 logger.warning("Job source %s failed: %s", src.name, err_msg)
                 if src_rec:
                     src_rec.last_error = err_msg
                 source_statuses.append({
                     "name": src.name,
                     "display_name": src.display_name,
+                    "category": reg_def.category if reg_def else "company_career",
+                    "search_method": "api_adapter",
                     "status": status_label,
                     "count": 0,
+                    "results_returned": 0,
+                    "new_discovered": 0,
+                    "duplicates": 0,
+                    "rejected_india": 0,
+                    "pagination_status": "error",
+                    "started_at": search_started_at.isoformat(),
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "duration_ms": 0,
+                    "from_cache": False,
                     "error": err_msg,
                 })
                 continue
 
+            batch = batch_result["items"]
             sources_succeeded += 1
             if src_rec:
                 src_rec.last_synced_at = now
                 src_rec.last_error = ""
 
-            reg_def = REGISTRY_MAP.get(src.name)
             is_official = bool(reg_def and reg_def.reliability_level == "official")
             src_india_count = 0
+            src_new_count = 0
+            src_dup_count = 0
+            src_rejected_india = 0
 
             for item in batch:
                 if payload.india_only and not item.is_india_verified:
+                    src_rejected_india += 1
+                    total_rejected_india += 1
                     continue
                 total_fetched += 1
                 src_india_count += 1
                 dup = _find_duplicate_job(db, item)
                 if dup:
+                    src_dup_count += 1
+                    total_duplicates += 1
                     if item.description and ("<div>" in (dup.description or "") or "<p>" in (dup.description or "") or "&lt;" in (dup.description or "")):
                         dup.description = item.description
                     _upsert_source_link(db, dup, item, is_official=is_official)
@@ -522,14 +679,77 @@ async def search_and_discover_jobs(
                     db.add(JobSkill(job_id=job.id, skill_name=sk, is_required=False))
                 _upsert_source_link(db, job, item, is_official=is_official)
                 discovered_count += 1
+                src_new_count += 1
 
             source_statuses.append({
                 "name": src.name,
                 "display_name": src.display_name,
-                "status": "Successfully searched",
+                "category": reg_def.category if reg_def else "company_career",
+                "search_method": "api_adapter",
+                "status": "Search successful",
                 "count": src_india_count,
+                "results_returned": len(batch),
+                "new_discovered": src_new_count,
+                "duplicates": src_dup_count,
+                "rejected_india": src_rejected_india,
+                "pagination_status": "limit_reached" if len(batch) >= payload.limit_per_source else "complete",
+                "started_at": batch_result["started_at"],
+                "completed_at": batch_result["completed_at"],
+                "duration_ms": batch_result["duration_ms"],
+                "from_cache": batch_result["from_cache"],
                 "error": "",
             })
+
+        # Add coverage entries for direct_search_link and disabled sources
+        queried_names = {s.name for s in sources}
+        for s in db_sources:
+            if s.name in queried_names:
+                continue
+            if not s.is_active:
+                source_statuses.append({
+                    "name": s.name,
+                    "display_name": s.display_name,
+                    "category": s.category,
+                    "search_method": s.search_method,
+                    "status": "Not searched (disabled)",
+                    "count": 0,
+                    "results_returned": 0,
+                    "new_discovered": 0,
+                    "duplicates": 0,
+                    "rejected_india": 0,
+                    "pagination_status": "not_applicable",
+                    "error": "",
+                })
+            elif s.search_method == "direct_search_link":
+                source_statuses.append({
+                    "name": s.name,
+                    "display_name": s.display_name,
+                    "category": s.category,
+                    "search_method": s.search_method,
+                    "status": "External search required",
+                    "count": 0,
+                    "results_returned": 0,
+                    "new_discovered": 0,
+                    "duplicates": 0,
+                    "rejected_india": 0,
+                    "pagination_status": "external_link",
+                    "error": "",
+                })
+            else:
+                source_statuses.append({
+                    "name": s.name,
+                    "display_name": s.display_name,
+                    "category": s.category,
+                    "search_method": s.search_method,
+                    "status": "Not searched",
+                    "count": 0,
+                    "results_returned": 0,
+                    "new_discovered": 0,
+                    "duplicates": 0,
+                    "rejected_india": 0,
+                    "pagination_status": "skipped",
+                    "error": "",
+                })
 
         # Detect expired jobs
         active_jobs = db.query(Job).filter(Job.is_expired.is_(False), Job.deadline_at.isnot(None)).all()
@@ -572,18 +792,40 @@ async def search_and_discover_jobs(
         .count()
     )
 
+    rejected_eligibility = (
+        db.query(JobMatch)
+        .join(Job, Job.id == JobMatch.job_id)
+        .filter(
+            JobMatch.user_id == current_user.id,
+            JobMatch.eligibility_status == "Not eligible",
+            Job.is_expired.is_(False),
+            Job.is_india_verified.is_(True),
+        )
+        .count()
+    )
+    rejected_resume = max(0, india_verified_count - resume_matched_count)
+
     summary_text = (
         f"Searched {len(sources)} automated sources ({sources_succeeded} succeeded, {sources_failed} unavailable/auth required). "
-        f"Found {total_fetched} India listings ({discovered_count} new). "
+        f"Found {total_fetched} India listings ({discovered_count} new, {total_duplicates} duplicates). "
         f"{india_verified_count} total active India-verified jobs ({internships_count} internships, {fresher_count} fresher/full-time), "
         f"{resume_matched_count} matching your resume (60%+)."
     )
 
+    completed_at = datetime.now(timezone.utc)
     task_rec.status = "completed"
     task_rec.sources_succeeded = sources_succeeded
     task_rec.sources_failed = sources_failed
-    task_rec.completed_at = datetime.now(timezone.utc)
-    task_rec.result_summary = {"summary_text": summary_text, "discovered": discovered_count}
+    task_rec.completed_at = completed_at
+    task_rec.result_summary = {
+        "summary_text": summary_text,
+        "discovered": discovered_count,
+        "duplicates": total_duplicates,
+        "rejected_india": total_rejected_india,
+        "rejected_eligibility": rejected_eligibility,
+        "rejected_resume": rejected_resume,
+        "queries_used": effective_queries,
+    }
 
     db.add(JobSearchHistory(
         user_id=current_user.id,
@@ -627,6 +869,21 @@ async def search_and_discover_jobs(
         "summary_text": summary_text,
         "sources_queried": [s.name for s in sources],
         "direct_search_links": direct_links,
+        "queries_used": effective_queries,
+        "last_successful_sync": completed_at.isoformat(),
+        "diagnostics": {
+            "search_started_at": search_started_at.isoformat(),
+            "search_completed_at": completed_at.isoformat(),
+            "queries_used": effective_queries,
+            "results_returned": total_fetched,
+            "new_discovered": discovered_count,
+            "duplicates": total_duplicates,
+            "rejected_india": total_rejected_india,
+            "rejected_eligibility": rejected_eligibility,
+            "rejected_resume": rejected_resume,
+            "cache_ttl_seconds": SEARCH_CACHE_TTL_SECONDS,
+            "source_coverage": source_statuses,
+        },
     }
 
 

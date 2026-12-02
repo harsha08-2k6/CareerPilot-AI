@@ -236,7 +236,7 @@ def test_source_registry_and_search_summary(client: TestClient):
     sources = res.json()
     assert len(sources) >= 50
     names = {s["name"] for s in sources}
-    assert {"linkedin_jobs", "naukri", "internshala", "aicte_internship", "greenhouse_india", "google_india"}.issubset(names)
+    assert {"linkedin_jobs", "naukri", "internshala", "aicte_internship", "greenhouse_india", "google_careers_india"}.issubset(names)
 
     # Toggle a source off and back on
     tog = client.put("/api/jobs/sources/arbeitnow", headers=headers, json={"is_active": False})
@@ -434,3 +434,123 @@ def test_upsert_source_link_handles_in_session_duplicates(client: TestClient):
         assert links[0].source_url == "https://boards.greenhouse.io/zscaler/jobs/5210010007"
     finally:
         db.close()
+
+
+def test_google_careers_internship_discovery_and_diagnostics(client: TestClient, monkeypatch):
+    import json
+    import httpx
+    from app.integrations.job_sources.india_filter import validate_india_location
+
+    # Also verify India remote detection in description
+    remote_india = validate_india_location(
+        "Remote",
+        title="Cybersecurity Intern",
+        description="This position is remote in India for B.Tech CSE students.",
+    )
+    assert remote_india.is_india_verified is True
+    assert remote_india.normalized_location == "Remote, India"
+
+    client.post("/api/auth/register", json={
+        "email": "google.intern@example.com",
+        "password": "Password123!",
+        "full_name": "Google Intern Tester",
+    })
+    login = client.post("/api/auth/login", json={
+        "email": "google.intern@example.com",
+        "password": "Password123!",
+    })
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    ds1_payload = [
+        [
+            [
+                "109976286780105414",
+                "Software Engineering Intern, Summer 2027",
+                "https://www.google.com/about/careers/applications/signin?jobId=test",
+                [None, "<ul><li>Build scalable security and distributed systems.</li></ul>"],
+                [None, "<h3>Minimum qualifications:</h3><ul><li>Currently pursuing BTech in Computer Science.</li></ul>"],
+                "projects/gweb-careers-proto",
+                None,
+                "Google",
+                "en-US",
+                [["Bengaluru, Karnataka, India", [], "Bengaluru", "560038", "KA", "IN"]],
+                [None, "<p>Join Google Engineering in Bengaluru for a summer internship.</p>"],
+                [2],
+                [1796123314, 0],
+            ],
+            [
+                "999999999999999999",
+                "Security Intern, Mountain View",
+                "https://www.google.com/about/careers/applications/signin?jobId=us",
+                [None, "<ul><li>US security role.</li></ul>"],
+                [None, "<h3>Minimum qualifications:</h3><ul><li>Must reside in US.</li></ul>"],
+                "projects/gweb-careers-proto",
+                None,
+                "Google",
+                "en-US",
+                [["Mountain View, CA, USA", [], "Mountain View", "94043", "CA", "US"]],
+                [None, "<p>US-only internship.</p>"],
+                [2],
+                [1796123314, 0],
+            ],
+        ],
+        None,
+        2,
+        20,
+    ]
+    fixture_html = (
+        "<html><script>AF_initDataCallback({key: 'ds:1', hash: '1', data:"
+        + json.dumps(ds1_payload)
+        + ", sideChannel: {}});</script></html>"
+    )
+
+    class _FakeResp:
+        status_code = 200
+        text = fixture_html
+
+    async def _fake_get(self, url, *args, **kwargs):
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+
+    search_res = client.post(
+        "/api/jobs/search",
+        headers=headers,
+        json={
+            "query": "",
+            "sources": ["google_careers_india"],
+            "include_demo": False,
+            "india_only": True,
+            "force_refresh": True,
+            "limit_per_source": 50,
+        },
+    )
+    assert search_res.status_code == 200, search_res.text
+    s_data = search_res.json()
+    assert s_data["discovered"] >= 1
+    assert "diagnostics" in s_data
+    assert len(s_data["queries_used"]) >= 5
+
+    browse_res = client.get(
+        "/api/jobs/browse?india_only=true&resume_filter=false&source=google_careers_india",
+        headers=headers,
+    )
+    assert browse_res.status_code == 200
+    items = browse_res.json()["items"]
+    assert any(
+        j["title"] == "Software Engineering Intern, Summer 2027"
+        and j["company"] == "Google"
+        and j["city"] == "Bengaluru"
+        and "google.com/about/careers/applications/jobs/results/109976286780105414" in j["application_url"]
+        for j in items
+    )
+    assert all("Mountain View" not in j["location"] for j in items)
+
+    diag_res = client.get("/api/jobs/diagnostics", headers=headers)
+    assert diag_res.status_code == 200
+    diag = diag_res.json()
+    assert diag["sources_checked"] == 1
+    assert any(
+        s["name"] == "google_careers_india" and s["status"] == "Search successful"
+        for s in diag["source_coverage"]
+    )

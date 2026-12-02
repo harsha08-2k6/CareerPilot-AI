@@ -130,6 +130,7 @@ export function DiscoverJobsPage() {
   const [limit, setLimit] = useState(24);
   const [selectedJob, setSelectedJob] = useState(null);
   const [showRegistry, setShowRegistry] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [activeCat, setActiveCat] = useState("all");
   const [searchSummary, setSearchSummary] = useState(null);
 
@@ -170,6 +171,11 @@ export function DiscoverJobsPage() {
   const { data: searchHistory = [] } = useQuery({
     queryKey: ["job-search-history"],
     queryFn: async () => (await api.get("/api/jobs/search-history")).data,
+  });
+
+  const { data: diagnosticsData } = useQuery({
+    queryKey: ["job-search-diagnostics"],
+    queryFn: async () => (await api.get("/api/jobs/diagnostics")).data,
   });
 
   const { data: resumes = [] } = useQuery({
@@ -227,15 +233,28 @@ export function DiscoverJobsPage() {
   const hasMore = Boolean(browseData?.has_more);
 
   const discoverMutation = useMutation({
-    mutationFn: async () =>
-      (await api.post("/api/jobs/search", { query, include_demo: false, india_only: true, limit_per_source: 40 }, { timeout: 90000 })).data,
+    mutationFn: async (opts = {}) =>
+      (
+        await api.post(
+          "/api/jobs/search",
+          {
+            query,
+            include_demo: false,
+            india_only: true,
+            force_refresh: Boolean(opts?.forceRefresh),
+            limit_per_source: 100,
+          },
+          { timeout: 120000 }
+        )
+      ).data,
     onSuccess: (data) => {
       setSearchSummary(data);
-      toast(`Searched ${data.sources_checked} sources. Found ${data.opportunities_found} India opportunities.`, "success");
+      toast(`Searched ${data.sources_checked} sources. Found ${data.opportunities_found} India opportunities (${data.discovered} new).`, "success");
       qc.invalidateQueries({ queryKey: ["jobs-browse"] });
       qc.invalidateQueries({ queryKey: ["recommended-jobs"] });
       qc.invalidateQueries({ queryKey: ["dashboard-analytics"] });
       qc.invalidateQueries({ queryKey: ["job-search-history"] });
+      qc.invalidateQueries({ queryKey: ["job-search-diagnostics"] });
       refetchSources();
     },
     onError: (err) => {
@@ -315,15 +334,19 @@ export function DiscoverJobsPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" onClick={() => setShowDiagnostics((p) => !p)}>
+            <Globe className="h-4 w-4" />
+            {showDiagnostics ? "Hide Diagnostics" : "Search Coverage & Diagnostics"}
+          </Button>
           <Button variant="outline" onClick={() => setShowRegistry((p) => !p)}>
             <SlidersHorizontal className="h-4 w-4" />
             {showRegistry ? "Hide Sources" : "Job Sources & Status"}
           </Button>
-          <Button variant="outline" onClick={() => discoverMutation.mutate()} disabled={discoverMutation.isPending}>
+          <Button variant="outline" onClick={() => discoverMutation.mutate({ forceRefresh: true })} disabled={discoverMutation.isPending}>
             <RefreshCw className={`h-4 w-4 ${discoverMutation.isPending ? "animate-spin" : ""}`} />
             Refresh Jobs
           </Button>
-          <Button onClick={() => discoverMutation.mutate()} disabled={discoverMutation.isPending}>
+          <Button onClick={() => discoverMutation.mutate({ forceRefresh: false })} disabled={discoverMutation.isPending}>
             <Search className="h-4 w-4" />
             {discoverMutation.isPending ? "Searching India..." : "Search All India Jobs"}
           </Button>
@@ -385,31 +408,135 @@ export function DiscoverJobsPage() {
         <Card className="p-4 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-indigo-400">Latest Search Summary</span>
-            {latestSummary.created_at && (
+            {(latestSummary.created_at || latestSummary.last_successful_sync) && (
               <span className="text-slate-500">
-                Last searched: {new Date(latestSummary.created_at).toLocaleString()}
+                Last updated: {new Date(latestSummary.last_successful_sync || latestSummary.created_at).toLocaleString()}
               </span>
             )}
           </div>
           <p className="mt-1 text-slate-300">{latestSummary.summary_text}</p>
           {latestSummary.source_statuses?.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-2">
-              {latestSummary.source_statuses.map((st) => (
-                <Badge
-                  key={st.name}
-                  variant={
-                    st.status === "Successfully searched"
-                      ? "success"
-                      : st.status === "Authentication required"
-                      ? "warning"
-                      : "danger"
-                  }
-                >
-                  {st.name}: {st.status} ({st.count})
-                </Badge>
-              ))}
+              {latestSummary.source_statuses
+                .filter((st) => st.search_method === "api_adapter" || st.status === "Search successful" || st.status === "Successfully searched" || st.status === "Authentication required" || st.status === "Search failed")
+                .map((st) => (
+                  <Badge
+                    key={st.name}
+                    variant={
+                      st.status === "Search successful" || st.status === "Successfully searched"
+                        ? "success"
+                        : st.status === "Authentication required"
+                        ? "warning"
+                        : "danger"
+                    }
+                  >
+                    {st.display_name || st.name}: {st.status} ({st.count})
+                  </Badge>
+                ))}
             </div>
           )}
+        </Card>
+      )}
+
+      {/* Search Coverage & Diagnostics Panel */}
+      {showDiagnostics && (
+        <Card className="space-y-4 p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold">Search Coverage &amp; Diagnostics</h2>
+              <p className="text-xs text-slate-400">
+                Real-time visibility into searched sources, generated queries, duplicates, and filter rejections.
+              </p>
+            </div>
+            {(searchSummary?.last_successful_sync || diagnosticsData?.last_successful_sync) && (
+              <Badge variant="info">
+                Last Sync: {new Date(searchSummary?.last_successful_sync || diagnosticsData?.last_successful_sync).toLocaleString()}
+              </Badge>
+            )}
+          </div>
+
+          {(() => {
+            const diag = searchSummary?.diagnostics || diagnosticsData;
+            if (!diag) return <p className="text-slate-400">Run a search to populate diagnostics.</p>;
+            const coverage = diag.source_coverage || [];
+            const queriesUsed = diag.queries_used || [];
+            return (
+              <>
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">Results Returned</div>
+                    <div className="mt-0.5 text-base font-bold text-slate-100">{diag.results_returned ?? diag.opportunities_found ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">New Jobs Saved</div>
+                    <div className="mt-0.5 text-base font-bold text-emerald-400">{diag.new_discovered ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">Duplicates Merged</div>
+                    <div className="mt-0.5 text-base font-bold text-slate-300">{diag.duplicates ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">Rejected (India)</div>
+                    <div className="mt-0.5 text-base font-bold text-amber-400">{diag.rejected_india ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">Ineligible</div>
+                    <div className="mt-0.5 text-base font-bold text-rose-400">{diag.rejected_eligibility ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="text-slate-400">Below Resume Threshold</div>
+                    <div className="mt-0.5 text-base font-bold text-slate-300">{diag.rejected_resume ?? 0}</div>
+                  </div>
+                </div>
+
+                {queriesUsed.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 font-semibold text-slate-300">Generated Search Queries ({queriesUsed.length})</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {queriesUsed.map((qText) => (
+                        <Badge key={qText} variant="default">{qText}</Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-1.5 font-semibold text-slate-300">Source Coverage ({coverage.length} sources)</div>
+                  <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                    {coverage.map((st) => (
+                      <div key={st.name} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 px-3 py-2">
+                        <div className="min-w-0">
+                          <span className="font-semibold text-slate-200">{st.display_name || st.name}</span>
+                          {st.error && <div className="mt-0.5 text-[11px] text-amber-400">{st.error}</div>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {typeof st.duration_ms === "number" && st.duration_ms > 0 && (
+                            <span className="text-[11px] text-slate-500">{st.duration_ms}ms</span>
+                          )}
+                          <Badge
+                            variant={
+                              st.status === "Search successful" || st.status === "Successfully searched"
+                                ? "success"
+                                : st.status === "External search required"
+                                ? "info"
+                                : st.status === "Authentication required"
+                                ? "warning"
+                                : st.status?.startsWith("Not searched")
+                                ? "default"
+                                : "danger"
+                            }
+                          >
+                            {st.status}
+                            {st.status === "Search successful" || st.status === "Successfully searched" ? ` – ${st.count} results` : ""}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </Card>
       )}
 

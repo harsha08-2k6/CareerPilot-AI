@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from app.ai.job_analyzer import JobDescriptionAnalyzer
 from app.core.config import get_settings
 from app.integrations.job_sources.base import BaseJobSource, NormalizedJob
 from app.integrations.job_sources.india_filter import validate_india_location
+from app.integrations.job_sources.query_generator import matches_keywords
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,8 @@ class GreenhouseIndiaSource(BaseJobSource):
         ("groww", "Groww"),
         ("airbnb", "Airbnb"),
         ("figma", "Figma"),
+        ("gitlab", "GitLab"),
+        ("datadog", "Datadog"),
     ]
 
     PRIORITY_KEYWORDS = (
@@ -69,7 +73,7 @@ class GreenhouseIndiaSource(BaseJobSource):
         "graduate", "trainee", "fresher", "analyst",
     )
 
-    async def fetch_jobs(self, query: str = "", limit: int = 40) -> List[NormalizedJob]:
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
         analyzer = JobDescriptionAnalyzer()
         candidates = []
 
@@ -81,7 +85,7 @@ class GreenhouseIndiaSource(BaseJobSource):
                         return []
                     return [(slug, company_name, j) for j in resp.json().get("jobs", [])]
                 except Exception as exc:
-                    logger.warning("Greenhouse board %s fetch failed: %s", slug, exc)
+                    logger.warning("Greenhouse board %s fetch failed: %s", slug, repr(exc))
                     return []
 
             batches = await asyncio.gather(*(fetch_board(s, c) for s, c in self.BOARDS))
@@ -90,12 +94,11 @@ class GreenhouseIndiaSource(BaseJobSource):
             for batch in batches:
                 for slug, company_name, item in batch:
                     title = item.get("title", "")
-                    title_low = title.lower()
                     loc_name = (item.get("location") or {}).get("name", "")
                     val = validate_india_location(loc_name, title=title)
                     if not val.is_india_verified:
                         continue
-                    if q_low and q_low not in title_low and q_low not in company_name.lower():
+                    if q_low and not matches_keywords(q_low, title, company_name, loc_name):
                         continue
                     candidates.append((slug, company_name, item, val))
 
@@ -108,12 +111,14 @@ class GreenhouseIndiaSource(BaseJobSource):
                 )
             )
             selected = candidates[:limit]
+            sem = asyncio.Semaphore(12)
 
             async def fetch_detail(slug: str, company_name: str, item: dict, val):
                 job_id = str(item.get("id", ""))
                 desc = ""
                 try:
-                    r = await client.get(f"{self.base_url}/{slug}/jobs/{job_id}")
+                    async with sem:
+                        r = await client.get(f"{self.base_url}/{slug}/jobs/{job_id}")
                     if r.status_code == 200:
                         desc = _strip_html(r.json().get("content", ""))
                 except Exception:
@@ -177,9 +182,10 @@ class LeverIndiaSource(BaseJobSource):
         ("paytm", "Paytm"),
         ("cred", "CRED"),
         ("spotify", "Spotify"),
+        ("zeta", "Zeta"),
     ]
 
-    async def fetch_jobs(self, query: str = "", limit: int = 30) -> List[NormalizedJob]:
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
         analyzer = JobDescriptionAnalyzer()
         results: List[NormalizedJob] = []
         q_low = query.lower().strip()
@@ -192,7 +198,7 @@ class LeverIndiaSource(BaseJobSource):
                         return []
                     return [(slug, company_name, j) for j in resp.json()]
                 except Exception as exc:
-                    logger.warning("Lever board %s fetch failed: %s", slug, exc)
+                    logger.warning("Lever board %s fetch failed: %s", slug, repr(exc))
                     return []
 
             batches = await asyncio.gather(*(fetch_board(s, c) for s, c in self.BOARDS))
@@ -205,7 +211,7 @@ class LeverIndiaSource(BaseJobSource):
                     val = validate_india_location(loc_name, title=title)
                     if not val.is_india_verified:
                         continue
-                    if q_low and q_low not in title.lower() and q_low not in company_name.lower():
+                    if q_low and not matches_keywords(q_low, title, company_name, loc_name):
                         continue
                     candidates.append((slug, company_name, item, val))
 
@@ -514,6 +520,236 @@ class ArbeitnowSource(BaseJobSource):
         return results
 
 
+def parse_google_careers_html(html_text: str) -> List[dict]:
+    """Extract structured job records from Google Careers AF_initDataCallback ds:1 payload."""
+    blocks = re.findall(
+        r"AF_initDataCallback\(\{key:\s*'([^']+)',\s*hash:\s*'[^']*',\s*data:(.*?),\s*sideChannel:",
+        html_text or "",
+        re.S,
+    )
+    for key, data_str in blocks:
+        if key != "ds:1":
+            continue
+        try:
+            parsed = json.loads(data_str)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                return parsed[0]
+        except Exception as exc:
+            logger.warning("Failed to parse Google Careers ds:1 JSON: %s", repr(exc))
+    return []
+
+
+class GoogleCareersIndiaSource(BaseJobSource):
+    """Official Google Careers public search results for India internships and full-time roles."""
+
+    name = "google_careers_india"
+    display_name = "Google Careers (India)"
+    source_type = "api"
+    base_url = "https://www.google.com/about/careers/applications/jobs/results/"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
+        analyzer = JobDescriptionAnalyzer()
+        raw_items: dict[str, dict] = {}
+        pages_to_fetch = []
+        if query and query.strip():
+            pages_to_fetch.append({"location": "India", "q": query.strip(), "page": "1"})
+            pages_to_fetch.append({"location": "India", "q": query.strip(), "target_level": "INTERN_AND_APPRENTICE", "page": "1"})
+        else:
+            pages_to_fetch.extend([
+                {"location": "India", "target_level": "INTERN_AND_APPRENTICE", "page": "1"},
+                {"location": "India", "q": "intern", "page": "1"},
+                {"location": "India", "q": "software engineer", "page": "1"},
+                {"location": "India", "q": "security", "page": "1"},
+                {"location": "India", "page": "1"},
+                {"location": "India", "page": "2"},
+            ])
+
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        ) as client:
+            async def fetch_page(params: dict):
+                try:
+                    resp = await client.get(self.base_url, params=params)
+                    if resp.status_code != 200:
+                        return []
+                    return parse_google_careers_html(resp.text)
+                except Exception as exc:
+                    logger.warning("Google Careers page fetch failed (%s): %s", params, repr(exc))
+                    return []
+
+            batches = await asyncio.gather(*(fetch_page(p) for p in pages_to_fetch))
+            for batch in batches:
+                for item in batch:
+                    if isinstance(item, list) and len(item) > 1 and item[0]:
+                        raw_items[str(item[0])] = item
+
+        results: List[NormalizedJob] = []
+        for job_id, item in raw_items.items():
+            title = str(item[1] or "Engineering Role").strip()
+            company = str((item[7] if len(item) > 7 and item[7] else "Google")).strip()
+
+            locs = item[9] if len(item) > 9 and isinstance(item[9], list) else []
+            loc_strings = [str(loc[0]) for loc in locs if isinstance(loc, list) and loc and loc[0]]
+            raw_loc = loc_strings[0] if loc_strings else "India"
+
+            resp_html = item[3][1] if len(item) > 3 and isinstance(item[3], list) and len(item[3]) > 1 else ""
+            qual_html = item[4][1] if len(item) > 4 and isinstance(item[4], list) and len(item[4]) > 1 else ""
+            about_html = item[10][1] if len(item) > 10 and isinstance(item[10], list) and len(item[10]) > 1 else ""
+            desc = _strip_html("\n\n".join(filter(None, [about_html, resp_html, qual_html]))) or title
+
+            val = validate_india_location(raw_loc, title=title, description=desc)
+            if not val.is_india_verified:
+                continue
+
+            if query and query.strip() and not matches_keywords(query, title, company, desc, raw_loc):
+                continue
+
+            analyzed = await analyzer.analyze(title, desc)
+            posted = None
+            if len(item) > 12 and isinstance(item[12], list) and item[12]:
+                try:
+                    ts = float(item[12][0])
+                    if ts > 0:
+                        posted = datetime.fromtimestamp(ts, tz=timezone.utc)
+                except Exception:
+                    posted = None
+
+            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:80]
+            app_url = f"https://www.google.com/about/careers/applications/jobs/results/{job_id}-{slug}?location=India"
+
+            results.append(
+                NormalizedJob(
+                    external_id=f"google-{job_id}",
+                    title=title,
+                    company=company,
+                    description=desc,
+                    application_url=app_url,
+                    source_name=self.name,
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode=analyzed.get("work_mode", "onsite"),
+                    opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                    required_experience=analyzed.get("required_experience", ""),
+                    internship_duration=analyzed.get("internship_duration", ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    minimum_qualification=analyzed.get("minimum_qualification", ""),
+                    graduation_year_min=analyzed.get("graduation_year_min"),
+                    graduation_year_max=analyzed.get("graduation_year_max"),
+                    posted_at=posted,
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+            if len(results) >= limit:
+                break
+
+        results.sort(key=lambda j: (0 if j.opportunity_type == "internship" else 1, j.title))
+        return results[:limit]
+
+
+class AmazonJobsIndiaSource(BaseJobSource):
+    """Official Amazon Jobs public JSON API for India internships and roles."""
+
+    name = "amazon_jobs_india"
+    display_name = "Amazon Jobs (India)"
+    source_type = "api"
+    base_url = "https://www.amazon.jobs/en/search.json"
+    is_auto_apply_permitted = False
+
+    async def fetch_jobs(self, query: str = "", limit: int = 100) -> List[NormalizedJob]:
+        analyzer = JobDescriptionAnalyzer()
+        queries = [query.strip()] if query and query.strip() else ["intern", "software development", "security"]
+        raw_jobs: dict[str, dict] = {}
+
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            headers={"User-Agent": "Mozilla/5.0"},
+        ) as client:
+            async def fetch_q(q_term: str):
+                try:
+                    resp = await client.get(
+                        self.base_url,
+                        params={
+                            "base_query": q_term,
+                            "country": "IND",
+                            "result_limit": min(50, limit),
+                            "offset": 0,
+                        },
+                    )
+                    if resp.status_code != 200:
+                        return []
+                    return resp.json().get("jobs", [])
+                except Exception as exc:
+                    logger.warning("Amazon Jobs fetch failed (%s): %s", q_term, repr(exc))
+                    return []
+
+            batches = await asyncio.gather(*(fetch_q(q_term) for q_term in queries))
+            for batch in batches:
+                for item in batch:
+                    jid = str(item.get("id_icims") or item.get("id") or "")
+                    if jid:
+                        raw_jobs[jid] = item
+
+        results: List[NormalizedJob] = []
+        for jid, item in raw_jobs.items():
+            title = str(item.get("title") or "Engineering Role").strip()
+            raw_loc = str(item.get("normalized_location") or item.get("location") or "India").strip()
+            desc_parts = [
+                item.get("description") or "",
+                item.get("basic_qualifications") or "",
+                item.get("preferred_qualifications") or "",
+            ]
+            desc = _strip_html("\n\n".join(filter(None, desc_parts))) or title
+            val = validate_india_location(raw_loc, title=title, description=desc)
+            if not val.is_india_verified:
+                continue
+
+            analyzed = await analyzer.analyze(title, desc)
+            job_path = item.get("job_path") or f"/en/jobs/{jid}"
+            app_url = f"https://www.amazon.jobs{job_path}" if str(job_path).startswith("/") else str(job_path)
+
+            results.append(
+                NormalizedJob(
+                    external_id=f"amazon-{jid}",
+                    title=title,
+                    company="Amazon",
+                    description=desc,
+                    application_url=app_url,
+                    source_name=self.name,
+                    location=val.normalized_location,
+                    country=val.country,
+                    state=val.state,
+                    city=val.city,
+                    is_india_verified=True,
+                    job_category=_infer_category(title),
+                    work_mode=analyzed.get("work_mode", "onsite"),
+                    opportunity_type="internship" if "intern" in title.lower() else analyzed.get("opportunity_type", "full_time"),
+                    required_experience=analyzed.get("required_experience", ""),
+                    internship_duration=analyzed.get("internship_duration", ""),
+                    required_skills=analyzed.get("required_skills", []),
+                    preferred_skills=analyzed.get("preferred_skills", []),
+                    minimum_qualification=analyzed.get("minimum_qualification", ""),
+                    graduation_year_min=analyzed.get("graduation_year_min"),
+                    graduation_year_max=analyzed.get("graduation_year_max"),
+                    verification_status="verified",
+                    is_demo=False,
+                )
+            )
+            if len(results) >= limit:
+                break
+
+        results.sort(key=lambda j: (0 if j.opportunity_type == "internship" else 1, j.title))
+        return results[:limit]
+
+
 class DemoJobSource(BaseJobSource):
     """Offline test-only India job fixtures (disabled in production when DEMO_MODE=false)."""
 
@@ -665,6 +901,8 @@ class DemoJobSource(BaseJobSource):
 
 def get_registered_sources(include_demo: bool = False) -> List[BaseJobSource]:
     sources: List[BaseJobSource] = [
+        GoogleCareersIndiaSource(),
+        AmazonJobsIndiaSource(),
         GreenhouseIndiaSource(),
         LeverIndiaSource(),
         AdzunaIndiaSource(),

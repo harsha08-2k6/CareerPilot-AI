@@ -6,10 +6,12 @@ from pydantic import BaseModel, Field
 
 class JobSearchRequest(BaseModel):
     query: str = ""
+    queries: Optional[List[str]] = None
     sources: Optional[List[str]] = None
     include_demo: bool = False
     india_only: bool = True
-    limit_per_source: int = Field(default=35, ge=1, le=100)
+    force_refresh: bool = False
+    limit_per_source: int = Field(default=100, ge=1, le=250)
 
 
 class JobMatchResponse(BaseModel):

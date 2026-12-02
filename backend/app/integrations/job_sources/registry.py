@@ -30,8 +30,28 @@ class SourceDefinition:
 JOB_SOURCE_REGISTRY: List[SourceDefinition] = [
     # Automated Public API & Official Career Board Adapters
     SourceDefinition(
+        name="google_careers_india",
+        display_name="Google Careers (Official India Search)",
+        category="company_career",
+        base_url="https://www.google.com/about/careers/applications/jobs/results/?location=India",
+        source_type="api",
+        search_method="api_adapter",
+        api_available=True,
+        reliability_level="official",
+    ),
+    SourceDefinition(
+        name="amazon_jobs_india",
+        display_name="Amazon Jobs (Official India Search)",
+        category="company_career",
+        base_url="https://www.amazon.jobs/en/search?country=IND",
+        source_type="api",
+        search_method="api_adapter",
+        api_available=True,
+        reliability_level="official",
+    ),
+    SourceDefinition(
         name="greenhouse_india",
-        display_name="Official Company Boards (Greenhouse India: Zscaler, Okta, Rubrik, Elastic, Databricks, Stripe, MongoDB, Coinbase, Groww, Airbnb, Figma)",
+        display_name="Official Company Boards (Greenhouse India: Zscaler, Okta, Rubrik, Elastic, Databricks, Stripe, MongoDB, Coinbase, Groww, Airbnb, Figma, GitLab, Datadog)",
         category="company_career",
         base_url="https://boards-api.greenhouse.io/v1/boards",
         source_type="api",
@@ -41,7 +61,7 @@ JOB_SOURCE_REGISTRY: List[SourceDefinition] = [
     ),
     SourceDefinition(
         name="lever_india",
-        display_name="Official Company Boards (Lever India: Meesho, Paytm, CRED, Spotify)",
+        display_name="Official Company Boards (Lever India: Meesho, Paytm, CRED, Spotify, Zeta)",
         category="company_career",
         base_url="https://api.lever.co/v0/postings",
         source_type="api",
@@ -133,9 +153,7 @@ JOB_SOURCE_REGISTRY: List[SourceDefinition] = [
     SourceDefinition("dgft", "DGFT Internship", "government_portal", "https://www.dgft.gov.in/", "government", "direct_search_link", False, "official"),
 
     # Official Company Career Pages (India)
-    SourceDefinition("google_india", "Google Careers (India)", "company_career", "https://www.google.com/about/careers/applications/jobs/results/?location=India", "career_board", "direct_search_link", False, "official", "https://www.google.com/about/careers/applications/jobs/results/?location=India&q={q}"),
     SourceDefinition("microsoft_india", "Microsoft Careers (India)", "company_career", "https://jobs.careers.microsoft.com/global/en/search?lc=India", "career_board", "direct_search_link", False, "official", "https://jobs.careers.microsoft.com/global/en/search?q={q}&lc=India"),
-    SourceDefinition("amazon_india", "Amazon Jobs (India)", "company_career", "https://www.amazon.jobs/en/locations/india", "career_board", "direct_search_link", False, "official", "https://www.amazon.jobs/en/search?base_query={q}&loc_query=India"),
     SourceDefinition("tcs", "TCS Careers", "company_career", "https://www.tcs.com/careers", "career_board", "direct_search_link", False, "official"),
     SourceDefinition("infosys", "Infosys Careers", "company_career", "https://www.infosys.com/careers/", "career_board", "direct_search_link", False, "official"),
     SourceDefinition("wipro", "Wipro Careers", "company_career", "https://careers.wipro.com/", "career_board", "direct_search_link", False, "official"),
