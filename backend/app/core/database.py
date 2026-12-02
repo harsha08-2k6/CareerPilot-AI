@@ -142,6 +142,9 @@ def ensure_schema_columns() -> None:
             existing = {col["name"] for col in inspector.get_columns(table_name)}
             for col_name, col_def in cols.items():
                 if col_name not in existing:
-                    if settings.DATABASE_URL.startswith("postgresql") and "BOOLEAN" in col_def:
-                        col_def = col_def.replace("DEFAULT 0", "DEFAULT FALSE").replace("DEFAULT 1", "DEFAULT TRUE")
+                    if settings.DATABASE_URL.startswith("postgresql"):
+                        if "BOOLEAN" in col_def:
+                            col_def = col_def.replace("DEFAULT 0", "DEFAULT FALSE").replace("DEFAULT 1", "DEFAULT TRUE")
+                        if col_def == "DATETIME":
+                            col_def = "TIMESTAMP"
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
